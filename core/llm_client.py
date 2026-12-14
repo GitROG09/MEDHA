@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from typing import Any, Optional
 
 from config.settings import LLM_PROVIDER, validate_settings
@@ -5,6 +6,20 @@ from core.providers.base import BaseLLMClient
 from core.providers.gemini_client import GeminiClient
 from core.providers.groq_client import GroqClient
 from utils.token_tracker import TokenTracker
+
+
+@dataclass(frozen=True)
+class StageLLMClients:
+    planner_client: BaseLLMClient
+    specialist_client: BaseLLMClient
+    synthesizer_client: BaseLLMClient
+
+
+_STAGE_PROVIDER_ROUTES = {
+    "groq": ("groq", "groq", "groq"),
+    "gemini": ("gemini", "gemini", "gemini"),
+    "groq_gemini": ("groq", "gemini", "groq"),
+}
 
 
 def create_llm_client(
@@ -35,6 +50,28 @@ def create_llm_client(
         raise ValueError(
             f"Unsupported LLM provider: '{target_provider}'. Supported providers are 'groq' and 'gemini'."
         )
+
+
+def create_stage_clients(
+    provider: str,
+    token_tracker: Optional[TokenTracker] = None,
+) -> StageLLMClients:
+    """Create and reuse clients for the provider's configured orchestration stages."""
+    route = _STAGE_PROVIDER_ROUTES.get(provider.lower().strip())
+    if route is None:
+        raise ValueError(f"Unsupported stage provider route: '{provider}'.")
+
+    tracker = token_tracker or TokenTracker(name=f"medha_{provider}_stages")
+    clients_by_provider: dict[str, BaseLLMClient] = {}
+    stage_clients = []
+    for stage_provider in route:
+        if stage_provider not in clients_by_provider:
+            clients_by_provider[stage_provider] = create_llm_client(
+                provider=stage_provider,
+                token_tracker=tracker,
+            )
+        stage_clients.append(clients_by_provider[stage_provider])
+    return StageLLMClients(*stage_clients)
 
 
 class LLMClient:
@@ -69,5 +106,7 @@ __all__ = [
     "GeminiClient",
     "LLMClient",
     "create_llm_client",
+    "create_stage_clients",
+    "StageLLMClients",
     "get_llm_client",
 ]

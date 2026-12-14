@@ -196,14 +196,19 @@ class MedhaOrchestrator:
         storage_mode: Optional[str] = None,
         execution_mode: Optional[str] = None,
         planner_client: Optional[BaseLLMClient] = None,
+        specialist_client: Optional[BaseLLMClient] = None,
+        synthesizer_client: Optional[BaseLLMClient] = None,
     ):
-        if llm_client is not None:
-            self.client = llm_client
-            self.tracker = llm_client.get_token_tracker()
-        else:
+        fallback_client = llm_client or specialist_client or synthesizer_client or planner_client
+        if fallback_client is None:
             self.tracker = TokenTracker(name="medha_orchestrator")
-            self.client = create_llm_client(token_tracker=self.tracker)
-        self.planner_client = planner_client or self.client
+            fallback_client = create_llm_client(token_tracker=self.tracker)
+        else:
+            self.tracker = fallback_client.get_token_tracker()
+        self.client = llm_client or fallback_client
+        self.planner_client = planner_client or fallback_client
+        self.specialist_client = specialist_client or fallback_client
+        self.synthesizer_client = synthesizer_client or fallback_client
         self.max_concurrency = max_concurrency
         self.max_repair_iterations = max_repair_iterations
         self.timeout_seconds = timeout_seconds
@@ -493,11 +498,11 @@ class MedhaOrchestrator:
         )
         estimated_input_tokens = 0
         provider = getattr(
-            self.client,
+            self.specialist_client,
             "provider_name",
-            self.client.__class__.__name__.removesuffix("Client").lower(),
+            self.specialist_client.__class__.__name__.removesuffix("Client").lower(),
         )
-        model = getattr(self.client, "default_model", None)
+        model = getattr(self.specialist_client, "default_model", None)
         _emit_execution_event(event_callback, execution_id, ExecutionEventType.EXECUTION_STARTED)
 
         try:
@@ -552,7 +557,7 @@ class MedhaOrchestrator:
                     with self.tracker.call_context(execution_id=execution_id, stage="generation"):
                         with self.tracker.operation("generation"):
                             answer = await asyncio.wait_for(
-                                self.client.generate_text(
+                                self.specialist_client.generate_text(
                                     prompt=prompt,
                                     system_instruction=system_instruction,
                                     temperature=settings.TEMPERATURE,
@@ -1072,7 +1077,11 @@ class MedhaOrchestrator:
         plan_artifact = frozen_plan
         plan: Optional[TaskPlan] = None
         message_bus: Optional[MessageBus] = None
-        agent_factory = AgentFactory(llm_client=self.client)
+        agent_factory = AgentFactory(
+            llm_client=self.client,
+            specialist_client=self.specialist_client,
+            synthesizer_client=self.synthesizer_client,
+        )
 
         try:
             # -------------------------------------------------------------

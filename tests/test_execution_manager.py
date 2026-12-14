@@ -212,7 +212,7 @@ async def test_selected_provider_is_used_for_single_pass(monkeypatch, provider):
     await job.task_handle
 
     assert observed["llm_client"] is clients[provider]
-    assert observed["planner_client"] is None
+    assert "planner_client" not in observed
 
 
 @pytest.mark.asyncio
@@ -266,6 +266,8 @@ async def test_combined_provider_uses_groq_planner_and_gemini_orchestration(monk
 
     assert observed["planner_client"] is clients["groq"]
     assert observed["llm_client"] is clients["gemini"]
+    assert observed["specialist_client"] is clients["gemini"]
+    assert observed["synthesizer_client"] is clients["groq"]
     assert observed["max_concurrency"] == 3
     assert observed["execution_mode"] == "balanced"
     assert clients["groq"].token_tracker is clients["gemini"].token_tracker

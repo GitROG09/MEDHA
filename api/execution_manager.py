@@ -144,18 +144,23 @@ class WebExecutionManager:
             from core.orchestrator import MedhaOrchestrator
 
             if self.orchestrator_factory is None:
-                from core.llm_client import create_llm_client
+                from core.llm_client import create_llm_client, create_stage_clients
 
-                planner_client = None
                 if provider == "groq_gemini":
-                    tracker = TokenTracker(name=f"web_{job.execution_id}")
-                    planner_client = create_llm_client(provider="groq", token_tracker=tracker)
-                    client = create_llm_client(provider="gemini", token_tracker=tracker)
+                    stage_clients = create_stage_clients(
+                        provider,
+                        token_tracker=TokenTracker(name=f"web_{job.execution_id}"),
+                    )
+                    client_kwargs = {
+                        "llm_client": stage_clients.specialist_client,
+                        "planner_client": stage_clients.planner_client,
+                        "specialist_client": stage_clients.specialist_client,
+                        "synthesizer_client": stage_clients.synthesizer_client,
+                    }
                 else:
-                    client = create_llm_client(provider=provider)
+                    client_kwargs = {"llm_client": create_llm_client(provider=provider)}
                 orchestrator = MedhaOrchestrator(
-                    llm_client=client,
-                    planner_client=planner_client,
+                    **client_kwargs,
                     max_concurrency=(
                         job.submission.max_specialists or settings.MAX_CONCURRENT_AGENTS
                     ),

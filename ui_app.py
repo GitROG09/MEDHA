@@ -6,7 +6,7 @@ from typing import Any
 import streamlit as st
 
 from config import settings
-from core.llm_client import create_llm_client
+from core.llm_client import StageLLMClients, create_stage_clients
 from core.orchestrator import MedhaOrchestrator
 from models.execution_policy import get_execution_mode_profile
 from utils.token_tracker import TokenTracker
@@ -47,14 +47,9 @@ def provider_ready(provider: str) -> tuple[bool, str]:
     raise ValueError(f"Unsupported UI provider: {provider}")
 
 
-def create_pipeline_clients(provider: str) -> tuple[Any, Any]:
+def create_pipeline_clients(provider: str) -> StageLLMClients:
     tracker = TokenTracker(name=f"medha_ui_{provider}")
-    if provider == "groq_gemini":
-        planner_client = create_llm_client(provider="groq", token_tracker=tracker)
-        execution_client = create_llm_client(provider="gemini", token_tracker=tracker)
-        return planner_client, execution_client
-    client = create_llm_client(provider=provider, token_tracker=tracker)
-    return client, client
+    return create_stage_clients(provider, token_tracker=tracker)
 
 
 def run_project_task(
@@ -65,13 +60,17 @@ def run_project_task(
     max_specialists: int | None = None,
     execution_mode: str | None = None,
 ) -> dict[str, Any]:
-    planner_client, execution_client = create_pipeline_clients(provider)
+    stage_clients = create_pipeline_clients(provider)
     orchestrator_kwargs = {
-        "llm_client": execution_client,
-        "planner_client": planner_client if provider == "groq_gemini" else None,
+        "llm_client": stage_clients.specialist_client,
         "storage_mode": "ephemeral",
     }
     if provider == "groq_gemini":
+        orchestrator_kwargs.update({
+            "planner_client": stage_clients.planner_client,
+            "specialist_client": stage_clients.specialist_client,
+            "synthesizer_client": stage_clients.synthesizer_client,
+        })
         execution_mode = execution_mode or settings.MEDHA_EXECUTION_MODE
         profile_limit = get_execution_mode_profile(execution_mode).max_specialists
         specialist_limit = min(

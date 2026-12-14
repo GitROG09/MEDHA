@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import ui_app
+from core.llm_client import StageLLMClients
 
 
 def test_provider_selection_maps_to_one_provider_client():
@@ -16,7 +17,7 @@ def test_run_project_task_uses_orchestrator_with_ephemeral_sources(monkeypatch):
     monkeypatch.setattr(
         ui_app,
         "create_pipeline_clients",
-        Mock(return_value=(selected_client, selected_client)),
+        Mock(return_value=StageLLMClients(selected_client, selected_client, selected_client)),
     )
     orchestrator = Mock()
     orchestrator.run_task = AsyncMock(
@@ -44,7 +45,6 @@ def test_run_project_task_uses_orchestrator_with_ephemeral_sources(monkeypatch):
     assert result["execution_kind"] == "single_pass"
     orchestrator_factory.assert_called_once_with(
         llm_client=selected_client,
-        planner_client=None,
         storage_mode="ephemeral",
     )
     run_kwargs = orchestrator.run_task.await_args.kwargs
@@ -62,7 +62,7 @@ def test_combined_provider_uses_planner_and_orchestrated_runner(monkeypatch):
     monkeypatch.setattr(
         ui_app,
         "create_pipeline_clients",
-        Mock(return_value=(planner_client, execution_client)),
+        Mock(return_value=StageLLMClients(planner_client, execution_client, planner_client)),
     )
     orchestrator = Mock()
     orchestrator._run_legacy_orchestrated_task = AsyncMock(
@@ -86,6 +86,8 @@ def test_combined_provider_uses_planner_and_orchestrated_runner(monkeypatch):
     orchestrator_factory.assert_called_once_with(
         llm_client=execution_client,
         planner_client=planner_client,
+        specialist_client=execution_client,
+        synthesizer_client=planner_client,
         storage_mode="ephemeral",
         max_concurrency=2,
         execution_mode="lite",

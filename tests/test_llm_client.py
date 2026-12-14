@@ -9,6 +9,7 @@ from core.llm_client import (
     GeminiClient,
     GroqClient,
     create_llm_client,
+    create_stage_clients,
 )
 from utils.retry import (
     LLMAuthError,
@@ -22,6 +23,46 @@ from utils.retry import (
     LLMTimeoutError,
 )
 from utils.token_tracker import TokenTracker
+
+
+@pytest.mark.parametrize(
+    ("route", "expected"),
+    [
+        ("groq", ("groq", "groq", "groq")),
+        ("gemini", ("gemini", "gemini", "gemini")),
+        ("groq_gemini", ("groq", "gemini", "groq")),
+    ],
+)
+def test_stage_client_factory_routes_providers_and_shares_tracker(monkeypatch, route, expected):
+    import core.llm_client as llm_client_module
+
+    tracker = TokenTracker(name=f"stage_route_{route}")
+    created = {}
+
+    class FakeClient:
+        def __init__(self, provider, token_tracker):
+            self.provider_name = provider
+            self.token_tracker = token_tracker
+
+    def fake_create(provider=None, token_tracker=None):
+        created.setdefault(provider, FakeClient(provider, token_tracker))
+        return created[provider]
+
+    monkeypatch.setattr(llm_client_module, "create_llm_client", fake_create)
+    clients = create_stage_clients(route, token_tracker=tracker)
+
+    assert tuple(
+        client.provider_name
+        for client in (
+            clients.planner_client,
+            clients.specialist_client,
+            clients.synthesizer_client,
+        )
+    ) == expected
+    assert len(created) == len(set(expected))
+    assert all(client.token_tracker is tracker for client in created.values())
+    if route == "groq_gemini":
+        assert clients.planner_client is clients.synthesizer_client
 
 
 def test_groq_per_minute_limit_with_billing_link_is_retryable():
