@@ -23,11 +23,10 @@ mcp = MCPServer(
     name="MEDHA-MultiAgent-Server",
     version="1.0.0",
     instructions=(
-        "MEDHA is an evidence-driven multi-agent intelligence system. "
+        "MEDHA is a single-pass LLM execution system. "
         "Use start_medha_task for background execution, "
         "get_execution_status to monitor jobs, "
-        "get_execution_result to retrieve results, and "
-        "get_verification_report to inspect evidence and claims."
+        "get_execution_result to retrieve results."
     ),
 )
 
@@ -35,8 +34,6 @@ mcp = MCPServer(
 @mcp.tool()
 async def start_medha_task(
     task: str,
-    max_concurrency: int = 4,
-    max_repair_iterations: int = 2,
     documents: list[str] | None = None,
     source_urls: list[str] | None = None,
 ) -> str:
@@ -44,8 +41,6 @@ async def start_medha_task(
     logger.info("MCP background task submitted.")
     result = await start_medha_task_impl(
         task=task,
-        max_concurrency=max_concurrency,
-        max_repair_iterations=max_repair_iterations,
         documents=documents,
         source_urls=source_urls,
     )
@@ -66,9 +61,8 @@ async def get_execution_result(job_id: str) -> str:
     return json.dumps(result, indent=2)
 
 
-@mcp.tool()
 async def get_verification_report(execution_id: str) -> str:
-    """Retrieve claims, evidence, review decisions, and repair history."""
+    """Legacy compatibility helper; single-pass runs do not produce verification reports."""
     result = await get_verification_report_impl(execution_id=execution_id)
     return json.dumps(result, indent=2)
 
@@ -76,16 +70,12 @@ async def get_verification_report(execution_id: str) -> str:
 @mcp.tool()
 async def run_medha_task(
     task: str,
-    max_concurrency: int = 4,
-    max_repair_iterations: int = 2,
     documents: list[str] | None = None,
     source_urls: list[str] | None = None,
 ) -> str:
     """Run a MEDHA task synchronously and return its final summary."""
     result = await run_medha_task_impl(
         task=task,
-        max_concurrency=max_concurrency,
-        max_repair_iterations=max_repair_iterations,
         documents=documents,
         source_urls=source_urls,
     )

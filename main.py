@@ -23,10 +23,9 @@ logger = get_logger("main")
 
 BANNER = """
 ======================================================================
-                              MEDHA AI
+                 MEDHA SINGLE-PASS
 ======================================================================
-               Multi-Agent Evidence-Driven Intelligence
-         Problem Statement 02 - Chain of Command (SEED 2026)
+             Direct, token-budgeted LLM execution
 ======================================================================
 """
 
@@ -246,6 +245,26 @@ def _format_rate(val: Any) -> str:
         return "N/A"
 
 
+def _print_result_summary(result) -> None:
+    print(f"Execution ID:          {result.execution_id}")
+    print(f"Execution Status:      {result.status}")
+    print(f"Provider / Model:      {result.provider} / {result.model or 'unknown'}")
+    print(f"Duration:              {result.duration_seconds:.3f}s")
+    print(f"Provider requests:     {result.request_count} ({result.retry_count} retries)")
+    if result.token_usage is None:
+        usage = "Unavailable"
+    else:
+        source = {
+            "provider_reported": "provider-reported",
+            "partially_reported": "partially reported",
+            "estimated": "estimated",
+        }.get(result.token_usage_source, "unknown source")
+        usage = f"{result.token_usage} ({source})"
+    print(f"Token usage:           {usage}")
+    if result.error:
+        print(f"Error:                 {result.error}")
+
+
 async def run_interactive_session(
     full_report: bool = False,
     persistent: bool = False,
@@ -261,10 +280,7 @@ async def run_interactive_session(
         sys.exit(1)
 
     storage_mode = "persistent" if persistent else settings.MEDHA_STORAGE_MODE
-    orchestrator = MedhaOrchestrator(
-        storage_mode=storage_mode,
-        execution_mode=execution_mode,
-    )
+    orchestrator = MedhaOrchestrator(storage_mode=storage_mode)
 
     while True:
         try:
@@ -278,48 +294,20 @@ async def run_interactive_session(
                 print("\nShutting down MEDHA AI. Goodbye!")
                 break
 
-            print("\n----------------------------------------------------------------------")
-            print("[1/5] Analyzing task & constructing dynamic specialist plan...")
-            print("[2/5] Spawning dynamic specialist agents & executing parallel subtasks...")
-            print("[3/5] Routing inter-agent messages & sharing findings on message bus...")
-            print("[4/5] Extracting specialist claims into the unreviewed claim ledger...")
-            print("[5/5] Synthesizing specialist outputs; adversarial review and repair are disabled...")
-            print("----------------------------------------------------------------------\n")
-
-            start_time = time.perf_counter()
+            print("\nSending task to the configured provider...\n")
             result = await orchestrator.run_task(
                 user_input,
                 diagnostics_callback=_print_execution_diagnostics,
             )
-            duration = round(time.perf_counter() - start_time, 2)
 
             print("======================================================================")
-            print("                         FINAL SYNTHESIS                              ")
+            print("                           FINAL ANSWER                               ")
             print("======================================================================\n")
-            print(_answer_for_console(result.final_answer, full_report))
+            print(_console_text(result.final_answer))
             print("\n======================================================================")
             print("                       EXECUTION SUMMARY                              ")
             print("======================================================================")
-            print(f"Execution ID:          {result.execution_id}")
-            print(f"Execution Status:      {result.status}")
-            print(f"Total Duration:        {duration}s")
-
-            rep = result.verification_report
-            print(f"Specialist Agents:     {len(result.generated_agents)}")
-            for agent in result.generated_agents:
-                print(f"  - {agent['role']} ({agent['status']})")
-
-            print(f"\nClaims Recorded:       {rep.get('total_claims', 0)}")
-            print("Claim Review:          Skipped; claims remain unreviewed")
-
-            if result.execution_status_reasons:
-                reasons = ", ".join(_safe_diagnostic_label(reason) for reason in result.execution_status_reasons)
-                print(f"Execution status reason(s): {reasons}")
-
-            if result.unresolved_questions:
-                print("\nUnresolved Open Risks / Caveats:")
-                for q in result.unresolved_questions:
-                    print(f"  * {q}")
+            _print_result_summary(result)
 
             print("======================================================================\n")
 
@@ -341,12 +329,8 @@ async def run_single_task(
     """Run a single task passed via command line."""
     validate_settings()
     storage_mode = "persistent" if persistent else settings.MEDHA_STORAGE_MODE
-    orchestrator = MedhaOrchestrator(
-        storage_mode=storage_mode,
-        execution_mode=execution_mode,
-    )
+    orchestrator = MedhaOrchestrator(storage_mode=storage_mode)
     print("Executing MEDHA task...\n")
-    print(f"Execution mode: {orchestrator.execution_mode_profile.mode.value}")
     result = await orchestrator.run_task(
         task_text,
         documents=documents,
@@ -354,14 +338,9 @@ async def run_single_task(
         storage_mode=storage_mode,
         diagnostics_callback=_print_execution_diagnostics,
     )
-    print(_answer_for_console(result.final_answer, full_report))
+    print(_console_text(result.final_answer))
     print("\n--- Summary ---")
-    print(f"Execution ID: {result.execution_id} | Duration: {result.duration_seconds}s | Status: {result.status}")
-    print(f"Execution mode: {result.execution_mode}")
-    print("Claim review: skipped; claims remain unreviewed.")
-    if result.execution_status_reasons:
-        reasons = ", ".join(_safe_diagnostic_label(reason) for reason in result.execution_status_reasons)
-        print(f"Execution status reason(s): {reasons}")
+    _print_result_summary(result)
     if not full_report and result.storage_mode == "persistent":
         print(f"Full report: logs/execution_{result.execution_id}.json (or rerun with --full)")
     elif not full_report:
@@ -413,7 +392,7 @@ def main():
             stream.reconfigure(encoding="utf-8", errors="replace")
 
     parser = argparse.ArgumentParser(
-        description="MEDHA: Dynamic Multi-Agent Evidence-Driven AI System"
+        description="MEDHA: Single-pass LLM execution system"
     )
     parser.add_argument(
         "--task",
@@ -444,7 +423,7 @@ def main():
     parser.add_argument(
         "--full",
         action="store_true",
-        help="Print the full verification report instead of only the direct answer",
+        help="Deprecated compatibility flag; MEDHA always prints the generated answer",
     )
     parser.add_argument(
         "--persistent",
@@ -454,7 +433,7 @@ def main():
     parser.add_argument(
         "--mode",
         choices=[mode.value for mode in ExecutionMode],
-        help="Execution policy: lite, balanced, or full (default: MEDHA_EXECUTION_MODE/full)",
+        help="Deprecated compatibility option; single-pass execution does not use specialist modes",
     )
     parser.add_argument("--document", action="append", dest="documents", help="Local PDF/DOCX/text source; may be repeated")
     parser.add_argument("--source-url", action="append", dest="source_urls", help="Approved HTTPS source URL; may be repeated")

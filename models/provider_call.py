@@ -54,6 +54,10 @@ class ProviderCallRecord(BaseSchema):
     timeout_source: str = "unavailable"
     request_timestamp: str = Field(default_factory=utcnow_iso)
     duration_seconds: Optional[float] = None
+    input_tokens: Optional[int] = None
+    output_tokens: Optional[int] = None
+    total_tokens: Optional[int] = None
+    token_usage_source: Literal["provider_reported", "estimated", "unavailable"] = "unavailable"
     status: ProviderCallStatus = ProviderCallStatus.IN_PROGRESS
     error_category: Optional[str] = None
     http_status_code: Optional[int] = None

@@ -2,7 +2,7 @@ import asyncio
 import math
 import time
 from contextlib import nullcontext
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from communication.message import Message
 from communication.message_bus import MessageBus
@@ -13,6 +13,7 @@ from core.task_manager import TaskManager
 from models.schemas import AgentStatus, MessageType, TaskStatus
 from models.execution_policy import ExecutionPolicy
 from models.task_models import SubTask, TaskPlan, TaskResult
+from utils.helpers import utcnow_iso
 from utils.logger import get_logger
 from utils.retry import (
     LLMBudgetExceededError,
@@ -72,6 +73,7 @@ class ExecutionEngine:
         task_id: str = "",
         execution_policy: Optional[ExecutionPolicy] = None,
         retriever: Optional[Any] = None,
+        event_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> List[TaskResult]:
         """Execute all planned subtasks respecting dependencies, running parallel stages concurrently."""
         policy = execution_policy or ExecutionPolicy()
@@ -87,17 +89,37 @@ class ExecutionEngine:
             f"ExecutionEngine starting plan with {len(plan.subtasks)} subtasks. "
             f"Max concurrency: {self.max_concurrency}, Timeout: {self.timeout_seconds}s"
         )
+        for subtask in plan.subtasks:
+            self._emit_event(
+                event_callback,
+                "subtask_queued",
+                task_id,
+                subtask,
+                details={"dependencies": list(subtask.dependencies)},
+            )
 
         while not task_manager.is_all_finished():
             remaining_seconds = deadline - time.perf_counter()
             if remaining_seconds <= 0:
-                self._mark_deadline_expired_pending(task_manager, agent_factory)
+                self._mark_deadline_expired_pending(task_manager, agent_factory, event_callback)
                 break
 
             ready_subtasks = task_manager.get_ready_subtasks()
             if not ready_subtasks:
                 if not task_manager.is_all_finished():
                     blocked = task_manager.block_unrunnable_subtasks()
+                    for result in blocked:
+                        subtask = task_manager.subtasks.get(result.subtask_id)
+                        if subtask is not None:
+                            self._emit_event(
+                                event_callback,
+                                "subtask_blocked",
+                                task_id,
+                                subtask,
+                                agent_id="scheduler",
+                                status="BLOCKED",
+                                error=result.error,
+                            )
                     logger.warning(
                         "No runnable subtasks remain; recorded %d dependency-blocked task(s).",
                         len(blocked),
@@ -112,6 +134,13 @@ class ExecutionEngine:
 
             # Mark all ready tasks as in progress
             for subtask in ready_subtasks:
+                self._emit_event(
+                    event_callback,
+                    "subtask_ready",
+                    task_id,
+                    subtask,
+                    details={"dependencies": list(subtask.dependencies)},
+                )
                 task_manager.mark_in_progress(subtask.id)
 
             # Execute batch concurrently under semaphore control
@@ -126,6 +155,7 @@ class ExecutionEngine:
                         task_id=task_id,
                         execution_policy=policy,
                         retriever=retriever,
+                        event_callback=event_callback,
                     ),
                     name=f"medha-subtask-{subtask.id}",
                 ): subtask
@@ -144,6 +174,7 @@ class ExecutionEngine:
                     task_map=tasks,
                     task_manager=task_manager,
                     deadline=deadline,
+                    event_callback=event_callback,
                 )
                 unfinished = {task for task in tasks if not task.done()}
                 for task in unfinished:
@@ -156,6 +187,7 @@ class ExecutionEngine:
                     agent_factory,
                     TaskStatus.CANCELLED,
                     "Parent MEDHA execution was cancelled.",
+                    event_callback=event_callback,
                 )
                 raise
 
@@ -173,6 +205,7 @@ class ExecutionEngine:
                         agent_factory,
                         TaskStatus.CANCELLED,
                         "Parent MEDHA execution was cancelled during timeout cleanup.",
+                        event_callback=event_callback,
                     )
                     raise asyncio.CancelledError
 
@@ -186,6 +219,7 @@ class ExecutionEngine:
                 task_map=tasks,
                 task_manager=task_manager,
                 deadline=deadline,
+                event_callback=event_callback,
             )
 
             for task in timed_out:
@@ -196,10 +230,11 @@ class ExecutionEngine:
                     agent_factory,
                     TaskStatus.TIMED_OUT,
                     f"Execution deadline of {self.timeout_seconds}s expired; worker cancellation was awaited.",
+                    event_callback=event_callback,
                 )
 
             if timed_out or deadline - time.perf_counter() <= 0:
-                self._mark_deadline_expired_pending(task_manager, agent_factory)
+                self._mark_deadline_expired_pending(task_manager, agent_factory, event_callback)
                 break
 
         total_duration = round(time.perf_counter() - start_time, 3)
@@ -210,6 +245,40 @@ class ExecutionEngine:
         )
 
         return list(task_manager.results.values())
+
+    @staticmethod
+    def _emit_event(
+        callback: Optional[Callable[[Dict[str, Any]], None]],
+        event_type: str,
+        task_id: str,
+        subtask: SubTask,
+        agent_id: Optional[str] = None,
+        status: Optional[str] = None,
+        error: Optional[str] = None,
+        details: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        if callback is None:
+            return
+        payload = {
+            "event_type": event_type,
+            "execution_id": task_id,
+            "timestamp": utcnow_iso(),
+            "entity_id": subtask.id,
+            "subtask_id": subtask.id,
+            "agent_id": agent_id,
+            "details": {
+                "role": subtask.role,
+                **(details or {}),
+            },
+        }
+        if status is not None:
+            payload["details"]["status"] = status
+        if error:
+            payload["details"]["error"] = error
+        try:
+            callback(payload)
+        except Exception:
+            logger.warning("Execution event callback failed.")
 
     async def _execute_single_subtask_with_timestamp(self, **kwargs):
         result = await self._execute_single_subtask(**kwargs)
@@ -241,40 +310,84 @@ class ExecutionEngine:
         except BaseException:
             return float("inf")
 
-    def _record_finished_tasks(self, done_tasks, task_map, task_manager, deadline) -> None:
+    def _record_finished_tasks(
+        self,
+        done_tasks,
+        task_map,
+        task_manager,
+        deadline,
+        event_callback=None,
+    ) -> None:
         for task in done_tasks:
             subtask = task_map[task]
             try:
                 result, completed_at = task.result()
             except asyncio.CancelledError:
+                reason = "Worker task was cancelled before producing a result."
                 self._record_result_status(
                     task_manager,
                     subtask,
                     TaskStatus.CANCELLED,
-                    "Worker task was cancelled before producing a result.",
+                    reason,
+                )
+                self._emit_event(
+                    event_callback,
+                    "agent_failed",
+                    task_manager.task_id,
+                    subtask,
+                    status="CANCELLED",
+                    error=reason,
                 )
             except Exception as error:
                 logger.error("Worker for subtask [%s] raised an unhandled exception: %s", subtask.id, error)
-                task_manager.record_result(
-                    TaskResult(
-                        subtask_id=subtask.id,
-                        agent_id="unknown",
-                        role=subtask.role,
-                        status=TaskStatus.FAILED,
-                        output="",
-                        error=_format_subtask_error(error, subtask.id),
-                    )
+                failure = TaskResult(
+                    subtask_id=subtask.id,
+                    agent_id="unknown",
+                    role=subtask.role,
+                    status=TaskStatus.FAILED,
+                    output="",
+                    error=_format_subtask_error(error, subtask.id),
+                )
+                task_manager.record_result(failure)
+                self._emit_event(
+                    event_callback,
+                    "agent_failed",
+                    task_manager.task_id,
+                    subtask,
+                    agent_id=failure.agent_id,
+                    status=getattr(failure.status, "value", str(failure.status)),
+                    error=failure.error,
                 )
             else:
                 if completed_at > deadline:
+                    reason = f"Execution deadline of {self.timeout_seconds}s expired before the worker completed."
                     self._record_result_status(
                         task_manager,
                         subtask,
                         TaskStatus.TIMED_OUT,
-                        f"Execution deadline of {self.timeout_seconds}s expired before the worker completed.",
+                        reason,
+                    )
+                    self._emit_event(
+                        event_callback,
+                        "agent_failed",
+                        task_manager.task_id,
+                        subtask,
+                        status="TIMED_OUT",
+                        error=reason,
                     )
                 else:
                     task_manager.record_result(result)
+                    event_type = "agent_completed" if result.status == TaskStatus.COMPLETED else "agent_failed"
+                    self._emit_event(
+                        event_callback,
+                        event_type,
+                        task_manager.task_id,
+                        subtask,
+                        agent_id=result.agent_id,
+                        status=getattr(result.status, "value", str(result.status)),
+                        error=result.error,
+                        details={"duration_seconds": result.duration_seconds},
+                    )
 
     def _record_terminal_tasks(
         self,
@@ -284,6 +397,7 @@ class ExecutionEngine:
         agent_factory,
         status: TaskStatus,
         reason: str,
+        event_callback=None,
     ) -> None:
         for task in selected_tasks:
             subtask = task_map[task]
@@ -300,6 +414,15 @@ class ExecutionEngine:
                     AgentStatus.TIMED_OUT if status == TaskStatus.TIMED_OUT else AgentStatus.CANCELLED
                 )
             self._record_result_status(task_manager, subtask, status, reason, agent)
+            self._emit_event(
+                event_callback,
+                "agent_failed",
+                task_manager.task_id,
+                subtask,
+                agent_id=getattr(agent, "agent_id", "scheduler"),
+                status=getattr(status, "value", str(status)),
+                error=reason,
+            )
 
     @staticmethod
     def _record_result_status(task_manager, subtask, status, reason, agent=None) -> None:
@@ -319,7 +442,7 @@ class ExecutionEngine:
             )
         )
 
-    def _mark_deadline_expired_pending(self, task_manager, agent_factory) -> None:
+    def _mark_deadline_expired_pending(self, task_manager, agent_factory, event_callback=None) -> None:
         task_manager.get_ready_subtasks()
         for subtask in task_manager.subtasks.values():
             if subtask.status == TaskStatus.PENDING:
@@ -328,6 +451,14 @@ class ExecutionEngine:
                     subtask,
                     TaskStatus.TIMED_OUT,
                     f"Execution deadline of {self.timeout_seconds}s expired before the specialist could start.",
+                )
+                self._emit_event(
+                    event_callback,
+                    "agent_failed",
+                    task_manager.task_id,
+                    subtask,
+                    status=TaskStatus.TIMED_OUT.value,
+                    error="Execution deadline expired before the specialist could start.",
                 )
 
     async def _execute_single_subtask(
@@ -340,11 +471,20 @@ class ExecutionEngine:
         task_id: str,
         execution_policy: ExecutionPolicy,
         retriever: Optional[Any] = None,
+        event_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> TaskResult:
         """Run a single specialist agent within concurrency limits and error isolation."""
         async with self.semaphore:
             start_time = time.perf_counter()
             agent = agent_factory.create_from_subtask(subtask, task_id=task_id)
+            self._emit_event(
+                event_callback,
+                "agent_started",
+                task_id,
+                subtask,
+                agent_id=agent.agent_id,
+                details={"objective": subtask.objective},
+            )
             if execution_policy.route_messages:
                 message_bus.register_agent(
                     agent.agent_id,
@@ -466,7 +606,7 @@ class ExecutionEngine:
                     if item["chunk_id"] in cited_refs or item["source_id"] in cited_refs
                 ]
 
-                return TaskResult(
+                result = TaskResult(
                     subtask_id=subtask.id,
                     agent_id=agent.agent_id,
                     role=agent.role,
@@ -487,11 +627,12 @@ class ExecutionEngine:
                     unresolved_questions=response.unresolved_questions,
                     duration_seconds=duration,
                 )
+                return result
 
             except Exception as e:
                 duration = round(time.perf_counter() - start_time, 3)
                 logger.error(f"Subtask [{subtask.id}] agent [{agent.role}] failed: {e}")
-                return TaskResult(
+                result = TaskResult(
                     subtask_id=subtask.id,
                     agent_id=agent.agent_id,
                     role=agent.role,
@@ -500,4 +641,15 @@ class ExecutionEngine:
                     error=_format_subtask_error(e, subtask.id),
                     duration_seconds=duration,
                 )
+                self._emit_event(
+                    event_callback,
+                    "agent_failed",
+                    task_id,
+                    subtask,
+                    agent_id=agent.agent_id,
+                    status=getattr(result.status, "value", str(result.status)),
+                    error=result.error,
+                    details={"duration_seconds": duration},
+                )
+                return result
 

@@ -587,7 +587,7 @@ async def test_failed_plan_preparation_persists_calls_collected_before_failure(m
     saved_records = []
     monkeypatch.setattr(
         "core.orchestrator.ExecutionRecord.save",
-        lambda record, filepath=None: saved_records.append(record.to_dict()) or filepath,
+        lambda record, filepath=None, **kwargs: saved_records.append(record.to_dict()) or filepath,
     )
 
     async def create_plan(self, task_description, max_subtasks=4):
@@ -691,48 +691,24 @@ async def test_normal_medha_execution_persists_provider_calls_without_benchmark_
     from core.orchestrator import MedhaOrchestrator
 
     task = "Normal non-benchmark execution"
-    plan = TaskPlan(
-        task="Synthesized plan identity",
-        subtasks=[SubTask(id="T1", role="Analyst", objective="Analyze task")],
-    )
     client, _, _ = _mock_gemini_client(
-        return_value=_response("planner response", prompt_tokens=6, candidate_tokens=2, total_tokens=8)
+        return_value=_response("direct answer", prompt_tokens=6, candidate_tokens=2, total_tokens=8)
     )
     orchestrator = MedhaOrchestrator(llm_client=client)
-
-    async def create_plan(self, task_description, max_subtasks=4):
-        await self.client.generate_text(task_description, temperature=0.2, max_tokens=40)
-        return plan
-
     saved_records = []
-    monkeypatch.setattr("core.orchestrator.TaskPlanner.create_plan", create_plan)
-    monkeypatch.setattr(
-        "core.orchestrator.ExecutionEngine.execute_plan",
-        AsyncMock(return_value=[
-            TaskResult(
-                subtask_id="T1",
-                agent_id="agent_T1",
-                role="Analyst",
-                status=TaskStatus.COMPLETED,
-            )
-        ]),
-    )
-    monkeypatch.setattr(
-        "agents.synthesizer_agent.SynthesizerAgent.synthesize",
-        AsyncMock(return_value="Mocked normal synthesis"),
-    )
     monkeypatch.setattr(
         "core.orchestrator.ExecutionRecord.save",
-        lambda record, filepath=None: saved_records.append(record.to_dict()) or filepath,
+        lambda record, filepath=None, **kwargs: saved_records.append(record.to_dict()) or filepath,
     )
 
     result = await orchestrator.run_task(task)
 
     assert result.status == "SUCCESS"
+    assert result.execution_mode == "single_pass"
     assert len(result.provider_call_records) == 1
     call = result.provider_call_records[0]
     assert call.execution_id == result.execution_id
-    assert call.stage == "planning"
+    assert call.stage == "generation"
     assert saved_records[0]["metadata"]["provider_calls"][0]["call_id"] == call.call_id
 
 

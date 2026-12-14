@@ -99,7 +99,6 @@ async def test_real_mcp_stdio_protocol_end_to_end():
                 "start_medha_task",
                 "get_execution_status",
                 "get_execution_result",
-                "get_verification_report",
                 "run_medha_task",
                 "run_baseline",
             }
@@ -107,6 +106,11 @@ async def test_real_mcp_stdio_protocol_end_to_end():
             for tool in tools.values():
                 assert tool.description
                 assert tool.input_schema["type"] == "object"
+            for name in ("start_medha_task", "run_medha_task"):
+                properties = tools[name].input_schema.get("properties", {})
+                assert "max_concurrency" not in properties
+                assert "max_repair_iterations" not in properties
+                assert "timeout_seconds" not in properties
 
             invalid_status = await _call_json(
                 session,
@@ -118,29 +122,15 @@ async def test_real_mcp_stdio_protocol_end_to_end():
             invalid_start = await _call_json(
                 session,
                 "start_medha_task",
-                {"task": "", "max_concurrency": 1, "max_repair_iterations": 0},
+                {"task": ""},
             )
             assert invalid_start["status"] == "REJECTED"
             assert "empty" in invalid_start["error"].lower()
 
-            malformed_start = await _call_json(
-                session,
-                "start_medha_task",
-                {"task": "valid", "max_concurrency": 0, "max_repair_iterations": 0},
-            )
-            assert malformed_start["status"] == "REJECTED"
-            assert "max_concurrency" in malformed_start["error"]
-
-            malformed_schema = await session.call_tool(
-                "start_medha_task",
-                {"task": "valid", "max_concurrency": "not-an-int", "max_repair_iterations": 0},
-            )
-            assert malformed_schema.is_error or malformed_schema.content
-
             failed_submission = await _call_json(
                 session,
                 "start_medha_task",
-                {"task": "raise from mocked orchestrator", "max_concurrency": 1},
+                {"task": "raise from mocked orchestrator"},
             )
             failed_job_id = failed_submission["job_id"]
             failed_status = None
@@ -160,18 +150,13 @@ async def test_real_mcp_stdio_protocol_end_to_end():
             accepted = await _call_json(
                 session,
                 "start_medha_task",
-                {
-                    "task": "Run the mocked protocol task",
-                    "max_concurrency": 1,
-                    "max_repair_iterations": 0,
-                },
+                {"task": "Run the mocked protocol task"},
             )
             assert accepted["job_id"].startswith("mcp_")
             job_id = accepted["job_id"]
 
             status = None
             result = None
-            report = None
             for _ in range(100):
                 status = await _call_json(
                     session,
@@ -179,11 +164,6 @@ async def test_real_mcp_stdio_protocol_end_to_end():
                     {"execution_id": job_id},
                 )
                 if status["status"] in {"COMPLETED", "AWAITING_DELIVERY"}:
-                    report = await _call_json(
-                        session,
-                        "get_verification_report",
-                        {"execution_id": job_id},
-                    )
                     result = await _call_json(
                         session,
                         "get_execution_result",
@@ -201,12 +181,8 @@ async def test_real_mcp_stdio_protocol_end_to_end():
             assert status["status"] == "COMPLETED"
             assert result["result"]["final_answer"] == "Protocol test result"
             assert result["result"]["execution_id"] == "exec_protocol_test"
-
-            assert report["job_id"] == job_id
-            assert report["total_claims"] == 1
-            assert report["unreviewed_claims"]
-            assert report["all_claims"]
-            assert report["evidence"]
+            assert result["result"]["request_count"] == 0
+            assert result["result"]["token_usage_source"] == "unavailable"
 
             malformed_status = await _call_json(
                 session,

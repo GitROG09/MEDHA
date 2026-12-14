@@ -1,6 +1,6 @@
 import asyncio
 from collections import defaultdict
-from typing import Dict, List, Optional, Set
+from typing import Callable, Dict, List, Optional, Set
 
 from communication.message import Message
 from models.schemas import MessageType
@@ -18,6 +18,7 @@ class MessageBus:
         max_messages_per_execution: int = 200,
         max_messages_per_agent: int = 50,
         max_response_depth: int = 3,
+        event_callback: Optional[Callable[[dict], None]] = None,
     ):
         if min(max_messages_per_execution, max_messages_per_agent) < 1:
             raise ValueError("Message limits must be positive.")
@@ -35,6 +36,7 @@ class MessageBus:
         self.max_messages_per_execution = max_messages_per_execution
         self.max_messages_per_agent = max_messages_per_agent
         self.max_response_depth = max_response_depth
+        self.event_callback = event_callback
         self._lock = asyncio.Lock()
 
     def register_agent(
@@ -136,6 +138,15 @@ class MessageBus:
             f"Message [{message.message_type}] from [{message.sender_id}] "
             f"-> [{message.recipient_id}]: {message.content[:50]}..."
         )
+        if self.event_callback is not None:
+            try:
+                self.event_callback({
+                    "event_type": "message_sent",
+                    "timestamp": message.timestamp,
+                    "message": message.model_dump(mode="json"),
+                })
+            except Exception:
+                logger.warning("Message event callback failed.")
         return True
 
     async def get_message(self, agent_id: str, timeout: Optional[float] = 0.1) -> Optional[Message]:

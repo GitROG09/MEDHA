@@ -16,12 +16,15 @@ logger = get_logger("specialist_agent")
 class SpecialistOutputSchema(BaseModel):
     """Pydantic schema requested from LLM for specialist agent execution."""
 
-    deliverable: str = Field(description="Comprehensive analysis and technical deliverable")
-    findings: List[str] = Field(default_factory=list, description="Core proposals, decisions, or results")
-    claims: List[str] = Field(default_factory=list, description="Factual assertions or quantitative statements requiring verification")
-    evidence_references: List[str] = Field(default_factory=list, description="Sources, benchmarks, or logical derivations supporting claims")
-    assumptions: List[str] = Field(default_factory=list, description="Underlying assumptions made")
-    unresolved_questions: List[str] = Field(default_factory=list, description="Open questions, risks, or caveats")
+    deliverable: str = Field(
+        max_length=8000,
+        description="Concise technical deliverable, at most 650 words; avoid repeating the structured lists",
+    )
+    findings: List[str] = Field(default_factory=list, max_length=8, description="Up to 8 core proposals, decisions, or results")
+    claims: List[str] = Field(default_factory=list, max_length=8, description="Up to 8 factual assertions requiring verification")
+    evidence_references: List[str] = Field(default_factory=list, max_length=8, description="Up to 8 exact evidence references supporting claims")
+    assumptions: List[str] = Field(default_factory=list, max_length=8, description="Up to 8 underlying assumptions")
+    unresolved_questions: List[str] = Field(default_factory=list, max_length=8, description="Up to 8 open questions, risks, or caveats")
 
     @field_validator(
         "findings",
@@ -129,7 +132,10 @@ class SpecialistAgent(BaseAgent):
             f"- 'evidence_references': list of exact Evidence IDs from the retrieved excerpts that support your claims; "
             f"do not invent IDs, URLs, or references\n"
             f"- 'assumptions': list of explicitly acknowledged assumptions\n"
-            f"- 'unresolved_questions': list of open questions or unresolved risks"
+            f"- 'unresolved_questions': list of open questions or unresolved risks\n\n"
+            "Keep the deliverable to at most 650 words. Limit each structured list to at most 8 concise items. "
+            "Do not repeat the findings, claims, assumptions, or questions verbatim in the deliverable. "
+            "Focus only on your assigned objective; leave cross-domain details to other specialists."
         )
         return prompt
 
@@ -145,8 +151,8 @@ class SpecialistAgent(BaseAgent):
         correction_prompt = (
             f"{prompt}\n\nThe previous response failed schema validation: "
             f"{original_error.validation_error}\n"
-            "Correct the JSON to match the required schema exactly. Preserve every meaningful finding and claim; "
-            "do not invent missing information. Previous response:\n"
+            "Correct the JSON to match the required schema exactly. Preserve key findings and claims concisely; "
+            "omit repeated explanation and do not invent missing information. Previous response:\n"
             f"{original_error.raw_text}"
         )
 
@@ -157,7 +163,7 @@ class SpecialistAgent(BaseAgent):
                 system_instruction=system_instruction,
                 model=self.model_name,
                 temperature=self.temperature,
-                max_retries=0,
+                max_retries=1,
             )
         except Exception as error:
             correction_error = error
@@ -188,7 +194,7 @@ class SpecialistAgent(BaseAgent):
                 system_instruction=system_instruction,
                 model=self.model_name,
                 temperature=self.temperature,
-                max_retries=0,
+                max_retries=1,
             )
             return SpecialistOutputSchema.model_validate(parse_json_safely(fallback_text))
         except Exception as fallback_error:

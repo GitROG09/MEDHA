@@ -504,6 +504,11 @@ async def test_gemini_generate_text_success():
     result = await client.generate_text("Hi")
 
     assert result == "Hello from Gemini"
+    call = tracker.get_provider_call_records()[0]
+    assert call.input_tokens == 15
+    assert call.output_tokens == 25
+    assert call.total_tokens == 40
+    assert call.token_usage_source == "provider_reported"
     summary = await tracker.get_summary()
     assert summary["successful_requests"] == 1
     assert summary["successful_requests"] == 1
@@ -527,6 +532,29 @@ async def test_gemini_generate_structured_success():
 
 
 @pytest.mark.asyncio
+async def test_gemini_generate_structured_retries_transient_server_error(monkeypatch):
+    class MockServerError(Exception):
+        code = 503
+
+    monkeypatch.setattr("core.providers.gemini_client.INITIAL_RETRY_DELAY", 0)
+    mock_client = MagicMock()
+    mock_client.aio.models.generate_content = AsyncMock(side_effect=[
+        MockServerError("503 temporary unavailable"),
+        _create_mock_gemini_response('{"title": "Recovered", "score": 82}'),
+    ])
+    client = GeminiClient(api_key="mock_key", client=mock_client)
+
+    result = await client.generate_structured(
+        "Generate plan",
+        response_schema=SampleOutput,
+        max_retries=1,
+    )
+
+    assert result.title == "Recovered"
+    assert mock_client.aio.models.generate_content.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_gemini_missing_usage_safe():
     """Verify GeminiClient gracefully handles missing usage_metadata."""
     tracker = TokenTracker(name="test")
@@ -539,6 +567,9 @@ async def test_gemini_missing_usage_safe():
     result = await client.generate_text("Test")
 
     assert result == "No usage text"
+    call = tracker.get_provider_call_records()[0]
+    assert call.total_tokens is None
+    assert call.token_usage_source == "unavailable"
     summary = await tracker.get_summary()
     assert summary["successful_requests"] == 1
 

@@ -3,6 +3,7 @@ import json
 import logging
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from contextlib import redirect_stdout
 from io import StringIO
@@ -326,7 +327,7 @@ async def test_ephemeral_outcomes_do_not_write_execution_content(monkeypatch, tm
 
     orchestrator._run_task = AsyncMock(side_effect=execute)
     try:
-        result = await orchestrator.run_task(private_text)
+        result = await orchestrator._run_legacy_orchestrated_task(private_text)
     finally:
         handler.flush()
         audit_logger.removeHandler(handler)
@@ -341,12 +342,12 @@ async def test_ephemeral_outcomes_do_not_write_execution_content(monkeypatch, tm
 
 
 @pytest.mark.parametrize(
-    ("fail_synthesis", "outcome"),
-    [(False, "SUCCESS"), (False, "PARTIAL_FAILURE"), (True, "FAILED")],
+    ("fail_generation", "expected_status"),
+    [(False, "SUCCESS"), (True, "FAILED")],
 )
 @pytest.mark.asyncio
 async def test_ephemeral_cli_success_and_failure_do_not_write_reports(
-    monkeypatch, tmp_path, capsys, fail_synthesis, outcome
+    monkeypatch, tmp_path, capsys, fail_generation, expected_status
 ):
     monkeypatch.setattr(settings, "MEDHA_STORAGE_MODE", "ephemeral")
     monkeypatch.setattr("main.validate_settings", lambda: None)
@@ -362,46 +363,18 @@ async def test_ephemeral_cli_success_and_failure_do_not_write_reports(
 
     monkeypatch.setattr("main._print_execution_diagnostics", capture_diagnostics)
 
-    async def execute(task, **kwargs):
-        record = ExecutionRecord(kwargs["execution_id"], task)
-        record.metadata["final_answer"] = "private CLI answer"
-        record.save((tmp_path / "logs" / f"execution_{kwargs['execution_id']}.json"))
-        if fail_synthesis:
-            raise RuntimeError("private synthesis failure")
-        return MedhaResult(
-            execution_id=kwargs["execution_id"],
-            task=task,
-            final_answer="CLI answer",
-            status=outcome,
-            execution_status_reasons=["specialist_subtask_failed"] if outcome == "PARTIAL_FAILURE" else [],
-            provider_call_records=[
-                ProviderCallRecord(
-                    attempt_number=1,
-                    retry_number=0,
-                    max_retry_attempts=2,
-                    provider="groq",
-                    model="mock-model",
-                    stage="verification",
-                    status=ProviderCallStatus.FAILED,
-                    error_category="LLMRateLimitError",
-                    http_status_code=429,
-                    provider_error_code="synthetic-private-code-marker",
-                    retry_classification="RETRYABLE",
-                    sanitized_error="LLMRateLimitError (status 429)",
-                ),
-                ProviderCallRecord(
-                    attempt_number=2,
-                    retry_number=1,
-                    max_retry_attempts=2,
-                    provider="groq",
-                    model="mock-model",
-                    stage="verification",
-                    status=ProviderCallStatus.SUCCEEDED,
-                ),
-            ],
-        )
-
-    orchestrator._run_task = AsyncMock(side_effect=execute)
+    response = MagicMock()
+    response.text = "CLI answer"
+    response.usage_metadata = SimpleNamespace(
+        prompt_token_count=4,
+        candidates_token_count=3,
+        total_token_count=7,
+        cached_content_token_count=None,
+    )
+    orchestrator.client._client.aio.models.generate_content = AsyncMock(
+        side_effect=RuntimeError("private generation failure") if fail_generation else None,
+        return_value=response,
+    )
     monkeypatch.setattr("main.MedhaOrchestrator", lambda **kwargs: orchestrator)
 
     await run_single_task("private CLI task")
@@ -412,23 +385,15 @@ async def test_ephemeral_cli_success_and_failure_do_not_write_reports(
     assert not list((tmp_path / "logs").glob("execution_*.json"))
     assert list((tmp_path / "ephemeral").glob("*")) == []
     assert len(diagnostic_snapshots) == 1
-    assert diagnostic_snapshots[0]["status"] == ("FAILED" if fail_synthesis else outcome)
-    if fail_synthesis:
-        assert "succeeded=0, failed=0" in output
-        assert "execution_setup_failed:RuntimeError" in output
-    else:
-        assert "succeeded=1, failed=1" in output
-        assert "retried_attempts=1" in output
-        assert "stage=verification" in output
-        assert "http_status=429" in output
-        assert "provider_code=N/A" in output
-        assert "synthetic-private-code-marker" not in output
-        assert "retry_classification=RETRYABLE" in output
-    assert "Tokens" not in output
+    assert diagnostic_snapshots[0]["status"] == expected_status
+    assert "Provider calls:" in output
+    assert "Token usage:" in output
+    if fail_generation:
+        assert "private generation failure" not in output
 
 
 @pytest.mark.asyncio
-async def test_cli_passes_selected_execution_mode_to_orchestrator(monkeypatch, tmp_path, capsys):
+async def test_cli_ignores_deprecated_execution_mode(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(settings, "MEDHA_STORAGE_MODE", "ephemeral")
     monkeypatch.setattr("main.validate_settings", lambda: None)
     orchestrator = _mock_orchestrator(monkeypatch, tmp_path)
@@ -436,7 +401,7 @@ async def test_cli_passes_selected_execution_mode_to_orchestrator(monkeypatch, t
         execution_id="exec_lite_cli",
         task="safe task",
         final_answer="safe answer",
-        execution_mode="lite",
+        execution_mode="single_pass",
         cleanup_verified=True,
     ))
     constructor_args = {}
@@ -449,9 +414,9 @@ async def test_cli_passes_selected_execution_mode_to_orchestrator(monkeypatch, t
 
     await run_single_task("safe task", execution_mode="lite")
 
-    assert constructor_args["execution_mode"] == "lite"
+    assert "execution_mode" not in constructor_args
     assert orchestrator.run_task.await_args.kwargs["storage_mode"] == "ephemeral"
-    assert "Execution mode: lite" in capsys.readouterr().out
+    assert "Execution mode: lite" not in capsys.readouterr().out
 
 
 def test_cli_rejects_execution_mode_for_benchmark(monkeypatch):
@@ -522,10 +487,10 @@ async def test_successful_retry_records_do_not_downgrade_execution_status(monkey
         task=task,
         final_answer="answer",
         provider_call_records=[failed_attempt, successful_retry],
-        token_usage={"prompt_tokens": 9, "candidate_tokens": 4, "total_tokens": 13},
+        token_usage=13,
     ))
 
-    result = await orchestrator.run_task("retry succeeded")
+    result = await orchestrator._run_legacy_orchestrated_task("retry succeeded")
 
     assert result.status == "SUCCESS"
     assert result.execution_status_reasons == []
@@ -542,7 +507,7 @@ async def test_orchestrator_cleans_ephemeral_workspace_after_success(monkeypatch
         execution_id=kwargs["execution_id"], task=task, final_answer="answer"
     ))
 
-    result = await orchestrator.run_task("private task")
+    result = await orchestrator._run_legacy_orchestrated_task("private task")
 
     assert result.final_answer == "answer"
     assert result.storage_mode == "ephemeral"
@@ -555,7 +520,7 @@ async def test_orchestrator_cleans_ephemeral_workspace_after_exception(monkeypat
     orchestrator = _mock_orchestrator(monkeypatch, tmp_path)
     orchestrator._run_task = AsyncMock(side_effect=RuntimeError("private failure detail"))
 
-    result = await orchestrator.run_task("private task")
+    result = await orchestrator._run_legacy_orchestrated_task("private task")
 
     assert result.status == "FAILED"
     assert result.cleanup_verified is True
@@ -574,7 +539,7 @@ async def test_failed_lite_run_reports_selected_mode_before_cleanup(monkeypatch,
         assert list((tmp_path / "ephemeral").glob("*"))
         snapshots.append(snapshot)
 
-    result = await orchestrator.run_task(
+    result = await orchestrator._run_legacy_orchestrated_task(
         "mode metadata test",
         diagnostics_callback=capture_diagnostics,
     )
@@ -599,7 +564,7 @@ async def test_orchestrator_cleans_ephemeral_workspace_after_cancellation(monkey
         snapshots.append(snapshot)
 
     with pytest.raises(asyncio.CancelledError):
-        await orchestrator.run_task("private task", diagnostics_callback=capture_diagnostics)
+        await orchestrator._run_legacy_orchestrated_task("private task", diagnostics_callback=capture_diagnostics)
 
     assert snapshots[0]["diagnostic_phase"] == "before_cleanup"
     assert snapshots[0]["status"] == "INTERRUPTED"
@@ -621,7 +586,7 @@ async def test_orchestrator_cleans_ephemeral_workspace_after_timeout(monkeypatch
     orchestrator._run_task = AsyncMock(side_effect=wait_forever)
 
     with pytest.raises(asyncio.TimeoutError):
-        await asyncio.wait_for(orchestrator.run_task("private timeout task"), timeout=0.05)
+        await asyncio.wait_for(orchestrator._run_legacy_orchestrated_task("private timeout task"), timeout=0.05)
 
     assert list((tmp_path / "ephemeral").glob("*")) == []
 
@@ -638,7 +603,7 @@ async def test_orchestrator_retains_only_when_persistent_mode_selected(monkeypat
         assert list((tmp_path / "persistent").glob("*"))
         snapshots.append(snapshot)
 
-    result = await orchestrator.run_task("private task", diagnostics_callback=capture_diagnostics)
+    result = await orchestrator._run_legacy_orchestrated_task("private task", diagnostics_callback=capture_diagnostics)
 
     assert result.storage_mode == "persistent"
     assert result.cleanup_verified is None
@@ -657,7 +622,7 @@ async def test_ephemeral_context_overrides_persistent_orchestrator(monkeypatch, 
     ))
 
     with storage_mode_context("ephemeral"):
-        result = await orchestrator.run_task("private task")
+        result = await orchestrator._run_legacy_orchestrated_task("private task")
 
     assert result.storage_mode == "ephemeral"
     assert result.cleanup_verified is True
@@ -677,7 +642,7 @@ async def test_orchestrator_reports_ephemeral_workspace_cleanup_failure(monkeypa
 
     monkeypatch.setattr("storage.workspace.shutil.rmtree", fail_removal)
 
-    result = await orchestrator.run_task("private task")
+    result = await orchestrator._run_legacy_orchestrated_task("private task")
 
     assert result.status == "PARTIAL_FAILURE"
     assert result.cleanup_verified is False

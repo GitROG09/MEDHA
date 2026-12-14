@@ -141,6 +141,28 @@ async def test_message_bus_deduplicates_and_isolates_executions():
 
 
 @pytest.mark.asyncio
+async def test_message_bus_emits_only_accepted_messages():
+    events = []
+    bus = MessageBus(event_callback=events.append)
+    bus.register_agent("sender", execution_id="exec_1")
+    bus.register_agent("recipient", execution_id="exec_1")
+    message = Message(
+        message_id="event-message",
+        sender_id="sender",
+        recipient_id="recipient",
+        execution_id="exec_1",
+        message_type=MessageType.FINDING,
+        content="A recorded finding",
+    )
+
+    assert await bus.publish(message) is True
+    assert await bus.publish(message) is False
+    assert len(events) == 1
+    assert events[0]["event_type"] == "message_sent"
+    assert events[0]["message"]["message_id"] == "event-message"
+
+
+@pytest.mark.asyncio
 async def test_message_limits_and_concurrent_publication():
     bus = MessageBus(max_messages_per_execution=2, max_messages_per_agent=2)
     bus.register_agent("a1", execution_id="exec")
@@ -631,6 +653,7 @@ async def test_execution_engine_finishes_independent_work_when_cycle_exists():
             SubTask(id="T3", role="Independent", objective="Run independently"),
         ],
     )
+    lifecycle_events = []
 
     results = await ExecutionEngine(max_concurrency=2, timeout_seconds=10).execute_plan(
         plan,
@@ -638,6 +661,7 @@ async def test_execution_engine_finishes_independent_work_when_cycle_exists():
         MessageBus(),
         SharedContext(task_id="exec_cycle", task_description="Cycle test"),
         task_id="exec_cycle",
+        event_callback=lifecycle_events.append,
     )
 
     outcomes = {result.subtask_id: result for result in results}
@@ -645,6 +669,10 @@ async def test_execution_engine_finishes_independent_work_when_cycle_exists():
     assert outcomes["T1"].status == TaskStatus.BLOCKED
     assert outcomes["T2"].status == TaskStatus.BLOCKED
     assert all("dependency cycle" in outcomes[subtask_id].error for subtask_id in ("T1", "T2"))
+    blocked_events = [event for event in lifecycle_events if event["event_type"] == "subtask_blocked"]
+    assert {event["subtask_id"] for event in blocked_events} == {"T1", "T2"}
+    ready_events = [event for event in lifecycle_events if event["event_type"] == "subtask_ready"]
+    assert {event["subtask_id"] for event in ready_events} == {"T3"}
 
 
 @pytest.mark.asyncio

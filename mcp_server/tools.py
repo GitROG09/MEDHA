@@ -15,13 +15,9 @@ logger = get_logger("mcp_tools")
 _execution_cache: Dict[str, MedhaResult] = OrderedDict()
 
 
-def _validate_execution_options(task: str, max_concurrency: int, max_repair_iterations: int) -> Optional[str]:
+def _validate_task(task: str) -> Optional[str]:
     if not task or not task.strip():
         return "Task description cannot be empty."
-    if not isinstance(max_concurrency, int) or isinstance(max_concurrency, bool) or max_concurrency < 1:
-        return "max_concurrency must be a positive integer."
-    if not isinstance(max_repair_iterations, int) or isinstance(max_repair_iterations, bool) or max_repair_iterations < 0:
-        return "max_repair_iterations must be a non-negative integer."
     return None
 
 
@@ -58,20 +54,16 @@ def get_cached_or_logged_execution(
 
 async def run_medha_task_impl(
     task: str,
-    max_concurrency: int = 4,
-    max_repair_iterations: int = 2,
     orchestrator: Optional[MedhaOrchestrator] = None,
     documents: Optional[list[str]] = None,
     source_urls: Optional[list[str]] = None,
 ) -> Dict[str, Any]:
     """Execute a task synchronously through MEDHA."""
-    validation_error = _validate_execution_options(task, max_concurrency, max_repair_iterations)
+    validation_error = _validate_task(task)
     if validation_error:
         return {"error": validation_error, "status": "FAILED"}
 
     orch = orchestrator or MedhaOrchestrator(
-        max_concurrency=max_concurrency,
-        max_repair_iterations=max_repair_iterations,
         storage_mode=MEDHA_STORAGE_MODE,
     )
 
@@ -84,41 +76,37 @@ async def run_medha_task_impl(
     )
     cache_execution_result(result)
 
-    rep = result.verification_report
-
     return {
         "execution_id": result.execution_id,
         "task": result.task,
         "final_answer": result.final_answer,
         "status": result.status,
         "duration_seconds": result.duration_seconds,
+        "provider": result.provider,
+        "model": result.model,
+        "request_count": result.request_count,
+        "retry_count": result.retry_count,
+        "input_tokens": result.input_tokens,
+        "output_tokens": result.output_tokens,
+        "token_usage": result.token_usage,
+        "token_usage_source": result.token_usage_source,
         "storage_mode": result.storage_mode,
         "cleanup_verified": result.cleanup_verified,
         "cleanup_error": result.cleanup_error,
-        "verification_status": {
-            "total_claims": rep.get("total_claims", 0),
-            "accepted_claims_count": len(rep.get("accepted_claims", [])),
-            "rejected_claims_count": len(rep.get("rejected_claims", [])),
-            "support_rate": rep.get("support_rate"),
-            "repair_success_rate": rep.get("repair_success_rate", 0.0),
-        },
-        "verification_report": rep,
         "retrieval_diagnostics": result.retrieval_diagnostics,
-        "unresolved_questions": result.unresolved_questions,
+        "error": result.error,
     }
 
 
 async def start_medha_task_impl(
     task: str,
-    max_concurrency: int = 4,
-    max_repair_iterations: int = 2,
     registry: Optional[ExecutionRegistry] = None,
     orchestrator_factory: Optional[Callable[[], MedhaOrchestrator]] = None,
     documents: Optional[list[str]] = None,
     source_urls: Optional[list[str]] = None,
 ) -> Dict[str, Any]:
     """Submit a MEDHA task for background execution."""
-    validation_error = _validate_execution_options(task, max_concurrency, max_repair_iterations)
+    validation_error = _validate_task(task)
     if validation_error:
         return {
             "error": validation_error,
@@ -132,8 +120,6 @@ async def start_medha_task_impl(
             orchestrator_factory()
             if orchestrator_factory is not None
             else MedhaOrchestrator(
-                max_concurrency=max_concurrency,
-                max_repair_iterations=max_repair_iterations,
                 storage_mode=MEDHA_STORAGE_MODE,
             )
         )
@@ -196,22 +182,17 @@ async def get_execution_status_impl(
     if not data:
         return {"error": f"Execution ID '{execution_id}' not found."}
 
+    metadata = data.get("metadata") or {}
     return {
         "execution_id": execution_id,
         "status": data.get("status", "UNKNOWN"),
         "duration_seconds": data.get("duration_seconds"),
-        "agent_statuses": [
-            {
-                "agent_id": agent.get("agent_id"),
-                "role": agent.get("role"),
-                "status": agent.get("status"),
-            }
-            for agent in data.get(
-                "generated_agents",
-                data.get("agent_records", []),
-            )
-        ],
-        "workflow_stages": data.get("workflow_stages", []),
+        "provider": data.get("provider", metadata.get("provider")),
+        "model": data.get("model", metadata.get("model")),
+        "request_count": data.get("request_count", metadata.get("request_count")),
+        "retry_count": data.get("retry_count", metadata.get("retry_count")),
+        "token_usage": data.get("token_usage", metadata.get("token_usage")),
+        "token_usage_source": data.get("token_usage_source", metadata.get("token_usage_source", "unavailable")),
         "error": data.get("error"),
     }
 
@@ -265,56 +246,13 @@ async def get_verification_report_impl(
     execution_id: str,
     registry: Optional[ExecutionRegistry] = None,
 ) -> Dict[str, Any]:
-    """Retrieve detailed verification information using a job or execution ID."""
+    """Legacy compatibility response; the single-pass system does not run verification."""
     if not execution_id:
         return {"error": "Execution ID must be provided."}
-
-    job_registry = registry or execution_registry
-
-    # A job ID gives access to the complete persisted MedhaResult.
-    job = await job_registry.get_job(execution_id, include_result=True)
-
-    if job is not None:
-        if not job.get("result"):
-            return {
-                "job_id": execution_id,
-                "status": job["status"],
-                "error": job["error"] or "Verification report is not available yet.",
-            }
-
-        data = job["result"]
-    else:
-        # Legacy execution-ID lookup.
-        data = get_cached_or_logged_execution(execution_id)
-
-    if not data:
-        return {"error": f"Execution ID '{execution_id}' not found."}
-
-    report = data.get("verification_report", {})
-
     return {
-        "execution_id": data.get("execution_id", execution_id),
-        "job_id": execution_id if job is not None else None,
-        "status": data.get("status", job["status"] if job else "UNKNOWN"),
-        "total_claims": report.get(
-            "total_claims",
-            len(data.get("claims", [])),
-        ),
-        "support_rate": report.get("support_rate"),
-        "accepted_claims": report.get("accepted_claims", []),
-        "rejected_claims": report.get("rejected_claims", []),
-        "unverifiable_claims": report.get("unverifiable_claims", []),
-        "unreviewed_claims": report.get("unreviewed_claims", []),
-        "needs_revision_claims": report.get("needs_revision_claims", []),
-        "all_claims": data.get("claims", []),
-        "evidence": data.get("evidence", []),
-        "review_decisions": data.get("review_decisions", []),
-        "deterministic_checks": report.get("deterministic_checks", []),
-        "repair_history": report.get(
-            "repair_history",
-            data.get("repair_history", []),
-        ),
-        "claim_extraction_errors": data.get("claim_extraction_errors", []),
+        "available": False,
+        "execution_id": execution_id,
+        "message": "Claim verification is not performed by single-pass MEDHA execution.",
     }
 
 

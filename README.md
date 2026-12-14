@@ -1,4 +1,4 @@
-# MEDHA — Multi-Agent Evidence-Driven Architecture
+# MEDHA — Direct LLM Execution
 
 [![Python 3.13](https://img.shields.io/badge/python-3.13-blue.svg)](https://www.python.org/)
 [![Groq API](https://img.shields.io/badge/Primary%20LLM-Groq-green.svg)](https://groq.com/)
@@ -7,32 +7,22 @@
 [![Model Context Protocol](https://img.shields.io/badge/MCP-2.3.0-purple.svg)](https://modelcontextprotocol.io/)
 
 **SEED Hackathon 2026** | **Problem Statement 02 — Chain of Command**  
-*Topic-Independent, Dynamically Orchestrated Multi-Agent Intelligence with Local Hybrid Retrieval, Ephemeral Execution Storage, and Adversarial Claim Review*
+*A bounded, single-pass assistant with Groq and Gemini provider support*
 
 ---
 
 ## 1. Executive Summary
 
-Traditional LLM workflows and naive multi-agent systems suffer from common failure modes:
-1. **Echo Chambers / False Consensus**: Agents with static personas simply agree with one another or uncritically validate the primary prompt.
-2. **Ungrounded Confidence**: High token probabilities and self-assessed confidence scores masquerade as factual evidence.
-3. **Rigid Predefined Roles**: Fixed agent configurations struggle when encountering novel, multi-disciplinary problems.
-4. **All-or-Nothing Rejection**: When an answer contains a single flaw, the entire output is either rejected or accepted with the flaw intact.
+MEDHA accepts a task and optionally retrieves from explicitly supplied sources. Selecting Groq or Gemini individually uses the single-pass path: one direct generation, without planning, agents, review, repair, or deliberation. The optional **Groq planning + Gemini execution** selection is a separate multi-call route that uses Groq for planning and Gemini for orchestrated execution. Combined runs support Lite, Balanced, and Advanced modes, plus a specialist target bounded by both the selected mode and backend `MAX_CONCURRENT_AGENTS`. Transient provider failures may cause bounded retries; request limits and retry counts are reported.
 
-**MEDHA** is designed to reduce these issues through a dynamic, evidence-aware multi-provider architecture. It does not guarantee factual correctness; reviewer acceptance is an LLM judgment, not proof.
-- **Multi-Provider LLM Architecture**: Uses **Groq** (`openai/gpt-oss-20b`) as its high-speed primary LLM provider while retaining **Google Gemini** (`gemini-3.8-flash`) as a fully supported alternative.
-- **Local Hybrid Retrieval**: Parses explicitly supplied PDF, DOCX, text, and structured-text sources, combines SQLite FTS5/BM25 keyword ranking with local FastEmbed vector similarity, and returns bounded excerpts with source locations.
-- **Ephemeral-by-Default Storage**: Gives each execution a unique workspace, uses an in-memory retrieval index in Ephemeral Mode, suppresses execution JSON persistence, redacts execution-specific log messages, and verifies cleanup.
-- **Dynamic Specialist Creation**: Analyzes each user task to dynamically determine the exact domain expertise required and creates custom specialist agents on the fly.
-- **Dependency-Aware Parallel Execution**: Automatically derives DAG dependencies, executing independent specialist subtasks concurrently while routing upstream findings to downstream specialists.
-- **Structured Inter-Agent Message Bus**: Agents exchange formal findings, questions, evidence, and challenges across dedicated asynchronous inboxes.
-- **Traceable Claim Ledger**: Tracks atomic claims, provenance, references, review status, and history. References are not treated as verified sources until retrieved or supplied with traceable content.
-- **Unreviewed Claims by Default**: Normal CLI and Task Lab runs retain specialist claims and provenance but skip adversarial review and repair; outputs are not evidence-verified.
-- **Hybrid Retrieval**: When local documents or allowlisted HTTPS sources are supplied, MEDHA combines SQLite FTS5/BM25 keyword search with local FastEmbed vectors and reciprocal-rank fusion.
-- **Privacy-Conscious Storage**: Ephemeral Mode is the default; per-execution retrieval data uses an isolated in-memory SQLite index and is cleaned after answer delivery.
-- **Transparent Truthful Execution**: Reports truthful statuses (`SUCCESS`, `PARTIAL_FAILURE`, `FAILED`), explicitly discloses when zero claims were available for verification, and never presents unverified fallback text as truth.
-- **Full Model Context Protocol (MCP) Server**: Exposes MEDHA tools over the official MCP Python SDK for seamless integration into external agent environments.
-- **Quantitative Benchmarking Suite**: Evaluates MEDHA against a single-agent baseline on reference criteria coverage, claim support rates, latency, and provider request counts.
+- **Provider abstraction**: Supports Groq and Google Gemini through the same client interface, individually or through the explicit combined route. Provider-reported token usage is preserved when available; local input estimates are labeled as estimates.
+- **Bounded execution**: Applies an estimated input-token admission limit, an output-token limit, a total request-attempt budget, request timeout, and overall execution timeout.
+- **Optional source context**: Retrieves excerpts only from local documents or approved HTTPS URLs explicitly supplied with the task. Retrieval supplies context; it does not independently verify the answer.
+- **Ephemeral-by-default storage**: Uses isolated execution workspaces and cleans them after completion. Persistent records require explicit configuration.
+- **Operational interfaces**: Offers a CLI, FastAPI/React workspace, and MCP tools over the same execution path.
+- **Separate benchmark compatibility**: Frozen-plan benchmark treatments remain available for explicit experiments; they are not the default task workflow.
+
+MEDHA does not guarantee factual correctness. A successful status means generation completed, not that the answer was independently verified.
 
 ---
 
@@ -40,42 +30,18 @@ Traditional LLM workflows and naive multi-agent systems suffer from common failu
 
 ```mermaid
 flowchart TD
-    User([User Prompt and optional documents]) --> Workspace[Ephemeral execution workspace]
-    Workspace --> Ingest[Parse, chunk, and index supplied sources]
-    Ingest --> Planner[Task Planner]
-    Planner -->|Dynamic Decomposition| Plan[Task Plan & DAG]
-    
-    subgraph ExecutionEngine [Parallel Execution Engine]
-        Plan --> T1[Specialist 1]
-        Plan --> T2[Specialist 2]
-        T1 & T2 -->|Dependencies| T3[Integrating Specialist]
-        Ingest -->|Relevant excerpts + source IDs| T1
-        Ingest -->|Relevant excerpts + source IDs| T2
-        Ingest -->|Relevant excerpts + source IDs| T3
-    end
-
-    subgraph Communication [Message Bus & Shared Context]
-        T1 <-->|Findings & Challenges| MsgBus[Message Bus]
-        T2 <-->|Evidence Sharing| MsgBus
-        T3 <-->|Questions & Notes| SharedCtx[Shared Context]
-        T3 <--> MsgBus
-    end
-
-    ExecutionEngine --> Extractor[Claim Extractor]
-    Extractor --> Ledger[(Evidence Ledger)]
-
-    subgraph Verification [Reliability & Verification Loop]
-        Ledger --> Reviewer[Adversarial Reviewer]
-        Reviewer -->|Audited Claims| Decision{Decision}
-        Decision -->|ACCEPT| Accepted[Accepted Claims]
-        Decision -->|REJECT / REVISE| Repair[Targeted Repair Engine]
-        Repair -->|Precision Corrections| Reviewer
-        Decision -->|Unresolvable| Unverifiable[Preserved Uncertainty]
-    end
-
-    Accepted & Unverifiable --> Synthesizer[Final Synthesizer]
-    Synthesizer --> FinalAnswer([Answer returned to user])
-    FinalAnswer --> Cleanup[Verify workspace cleanup]
+    User([Task and optional supplied sources]) --> Workspace[Execution workspace]
+    Workspace --> Retrieval[Optional bounded source retrieval]
+    Retrieval --> Budget[Estimate input size and enforce limits]
+   Budget --> Route{Provider selection}
+   Route -->|Groq or Gemini| Direct[One direct provider generation]
+   Route -->|Groq + Gemini| Planner[Groq planning]
+   Planner --> Execution[Gemini orchestrated execution]
+   Direct --> Result[Execution result]
+   Execution --> Result
+   Direct -->|Bounded transient retry if needed| Direct
+   Execution -->|Bounded transient retry if needed| Execution
+    Result --> Cleanup[Workspace cleanup]
 ```
 
 ---
@@ -107,6 +73,19 @@ MEDHA/
 │   ├── execution_engine.py     # Dependency-aware concurrent executor
 │   ├── task_manager.py         # Subtask state machine & dependency DAG
 │   └── workflow.py             # Lifecycle stage tracker & audit trail
+│
+├── api/
+│   ├── app.py                  # FastAPI app, lifecycle, CORS, and built frontend fallback
+│   ├── routes.py               # Execution, history, SSE, verification, settings, and benchmark routes
+│   ├── execution_manager.py    # Bounded async web execution registry
+│   ├── persisted_records.py    # Safe readers for JSON execution and benchmark reports
+│   ├── schemas.py              # Validated API request and response models
+│   └── security.py             # Credential redaction for API payloads
+│
+├── frontend/
+│   ├── src/                    # React/TypeScript workspace pages and components
+│   ├── package.json            # Vite, Tailwind, React Flow, Recharts, and test scripts
+│   └── vite.config.ts          # Local API proxy and frontend test setup
 │
 ├── agents/
 │   ├── base_agent.py           # Abstract agent base class
@@ -143,6 +122,7 @@ MEDHA/
 │
 ├── models/
 │   ├── schemas.py              # Enums (TaskStatus, MessageType, ClaimStatus)
+│   ├── execution_events.py     # Typed execution lifecycle event schema
 │   ├── task_models.py          # SubTask, TaskPlan, TaskResult schemas
 │   ├── agent_models.py         # AgentConfig and AgentResponse schemas
 │   └── verification_models.py  # Claim, Evidence, ReviewFeedback, Report
@@ -242,20 +222,25 @@ python main.py --task "Explain how database indexes help queries."
 ```
 By default this uses Ephemeral Mode. `--full` prints the complete audit; an execution JSON file is written only in Persistent Mode.
 
-### Web Task Lab
-Launch the local comparison UI:
+### MEDHA Intelligence Workspace
+Start the local FastAPI backend in one terminal:
 ```powershell
-streamlit run ui_app.py --server.address 127.0.0.1
+python -m api
 ```
-The Task Lab defaults to Groq and runs Ephemerally. It compares Lite, Balanced, and Full specialist workflows without claim verification or support-rate reporting. Results show provider request status and elapsed time; MEDHA does not calculate token usage or dollar cost.
 
-Select an orchestration mode for a task with `--mode lite`, `--mode balanced`, or `--mode full`. The default is `MEDHA_EXECUTION_MODE=full`.
+Start the React development server in another terminal:
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+Open `http://127.0.0.1:5173`. FastAPI is available at `http://127.0.0.1:8000`; its interactive API schema is at `http://127.0.0.1:8000/docs`. Both services bind to loopback by default. In production, `npm run build` writes `frontend/dist`; FastAPI serves the built application and client-side routes when that directory exists.
 
-- **Lite:** up to two independently executed specialists, claim extraction, and synthesis; deliberation, review, and repair are disabled.
-- **Balanced:** up to three dependency-aware specialists, claim extraction, and synthesis; deliberation, review, and repair are disabled.
-- **Full:** configured specialist count, dependency-aware deliberation, claim extraction, and synthesis; review and repair are disabled.
+The workspace submits to the same `MedhaOrchestrator` single-pass path as the CLI. Provider state reflects backend configuration metadata only and is never probed with a live request. API keys are not returned. Local documents must already exist beneath `MEDHA_DOCUMENTS_DIR`; source URLs must be credential-free HTTPS URLs on `MEDHA_ALLOWED_SOURCE_DOMAINS`. Web executions use the configured storage mode. In ephemeral mode, bounded web history is held in memory and is lost when the API process restarts. Token usage is shown only when provider-reported or estimated data is available, with its source labeled.
 
-Modes are coverage/latency tradeoffs, not quality guarantees. Normal runs label extracted claims as unreviewed and do not calculate a support rate. Explicit frozen-plan benchmark treatments retain their configured review behavior. `MAX_PARALLEL_LLM_REQUESTS` limits in-flight provider requests across agents sharing the task tracker; it is separate from specialist scheduling (`MAX_CONCURRENT_AGENTS`). `MAX_LLM_CALLS_PER_TASK` remains the shared total-attempt budget and counts retries/fallback attempts.
+Run the frontend checks with `cd frontend; npm test; npm run build`. Python API and event tests use mocked orchestrators and do not call a live provider.
+
+Single-provider CLI, API, and MCP runs use the single-pass path. The combined Groq/Gemini web and Streamlit route supports Lite, Balanced, and Advanced orchestration modes. The legacy CLI `--mode` flag remains only for command-line compatibility and does not change single-pass execution. `MAX_LLM_CALLS_PER_TASK` limits total provider attempts, including retries. `MAX_INPUT_TOKENS_PER_TASK` is enforced using a local estimate; provider-reported usage, when available, is recorded separately. `MAX_OUTPUT_TOKENS_PER_CALL` sets the completion limit. `PROVIDER_REQUEST_TIMEOUT_SECONDS` optionally bounds each provider request, while `EXECUTION_TIMEOUT_SECONDS` bounds the complete task.
 
 Supply local sources explicitly with repeated `--document` arguments:
 ```powershell
@@ -285,12 +270,11 @@ Retrieval is activated only when a task supplies `--document` paths or approved 
 - PDF parsing retains page numbers; DOCX parsing retains section headings where available.
 - Chunks retain source ID, name, reference, chunk ID, page/heading, source type, and retrieval timestamp.
 - SQLite FTS5 provides BM25 keyword ranking. FastEmbed generates local vectors. Reciprocal-rank fusion combines the two rankings; no paid embedding API is used.
-- Only retrieved chunks explicitly cited by a specialist using their exact chunk ID are registered as retrieved evidence for review.
-- The reviewer receives the actual excerpt and source metadata, not just a URL. An agent-generated URL is still unverified until MEDHA fetches it through the approved-source loader.
+- Retrieved excerpts are added to the generation context with their source references. MEDHA does not run a reviewer or independently validate citations in single-pass mode.
 - Ephemeral Mode keeps chunks and vectors in an execution-local in-memory SQLite database. Persistent Mode stores an execution-local SQLite index under `data/executions/` and expires it according to the retention setting.
 - The local embedding model may be downloaded on first use and cached outside the execution workspace. It is generic model data, not a document or task artifact.
 
-If no relevant excerpts are found, MEDHA tells the specialist that no registered source was available; it does not fabricate a citation. In Strict mode, unsupported claims should remain unverified. In General mode, limited common-knowledge claims may be accepted but are labeled as not externally evidenced.
+If no relevant excerpts are found or retrieval fails, MEDHA records retrieval diagnostics and does not claim that unavailable sources were used. The generated answer is not independently verified.
 
 ### 3. Single-Agent Baseline
 Run a task using the un-orchestrated single-agent baseline for direct comparison:
@@ -326,7 +310,7 @@ MEDHA does not calculate or report dollar costs. Use the provider's billing cons
 
 Tests use mocked providers and deterministic fixtures. Do not treat successful mocked tests as evidence of live provider behavior. The benchmark command is an explicit live experiment and should only be run intentionally with valid provider configuration.
 
-For live validation, first confirm provider quota in its console, then run a small two- or three-specialist task. Compare discovered, deduplicated/registered, capacity-rejected, reviewed, and unreviewed claims. Include deliberately unsupported empirical claims and confirm they are not accepted without external evidence. Run the larger attendance-system task only after the smaller run completes successfully. Do not treat a successful mocked test as evidence of live provider behavior.
+No live provider call is required to run the automated test suite. Live requests should be made separately and intentionally, with a known provider budget; mocked tests do not establish live API reliability or factual accuracy.
 
 Known limitations to retain when interpreting results:
 - Claim-kind classification is heuristic and can miss unusual or misleading phrasing, including performance targets framed as implied measurements. It should be evaluated against a deliberately constructed difficult-claims set.
@@ -338,10 +322,10 @@ Start MEDHA as a standard MCP server over stdio:
 python main.py --mcp
 ```
 Exposed Tools:
-- `run_medha_task(task: str, max_concurrency: int = 4, max_repair_iterations: int = 2, documents: list[str] = [], source_urls: list[str] = [])`
-- `start_medha_task(task: str, ..., documents: list[str] = [], source_urls: list[str] = [])`
+- `run_medha_task(task: str, documents: list[str] = [], source_urls: list[str] = [])`
+- `start_medha_task(task: str, documents: list[str] = [], source_urls: list[str] = [])`
 - `get_execution_status(execution_id: str)`
-- `get_verification_report(execution_id: str)`
+- `get_execution_result(job_id: str)`
 - `run_baseline(task: str, model: str = "")`
 
 In Ephemeral Mode, MCP local document paths must resolve under `MEDHA_DOCUMENTS_DIR`. A background result stays in memory awaiting delivery; fetching it clears task-specific result data. Select Persistent Mode before server startup if durable MCP recovery is required.
@@ -350,10 +334,10 @@ In Ephemeral Mode, MCP local document paths must resolve under `MEDHA_DOCUMENTS_
 
 ## 6. Truthful Execution Statuses
 
-MEDHA introduces truthful execution reporting to eliminate phantom successes:
-- **`SUCCESS`**: No qualifying workflow interruption was recorded. This does not mean every claim was supported or factually true.
-- **`PARTIAL_FAILURE`**: Useful work may exist, but a specialist or a critical stage (retrieval, deliberation, extraction, verification, repair, synthesis, or cleanup) was incomplete.
-- **`FAILED`**: Zero specialist subtasks completed successfully. The workflow terminates with a transparent failure report detailing subtask errors and explicitly stating that no claims were available for verification. Fallback text is **never** presented as verified truth.
+Single-pass status describes generation, not factual accuracy:
+- **`SUCCESS`**: The provider returned an answer and no retrieval interruption was recorded. The answer has not been independently verified.
+- **`PARTIAL_FAILURE`**: An answer was returned, but optional source retrieval was incomplete.
+- **`FAILED`**: No usable answer was returned, for example because of a budget, timeout, authentication, quota, or provider error. The result includes a safe error category and provider/request metadata where available.
 
 ---
 

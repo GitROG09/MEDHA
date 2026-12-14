@@ -65,7 +65,7 @@ async def test_execution_mode_profiles_apply_without_changing_review_policy(
         return MedhaResult(execution_id=kwargs["execution_id"], task=task, final_answer="answer")
 
     orchestrator._run_task = AsyncMock(side_effect=run_profile)
-    result = await orchestrator.run_task("Mode profile test")
+    result = await orchestrator._run_legacy_orchestrated_task("Mode profile test")
 
     assert result.execution_mode == mode.value
     assert captured["max_subtasks"] == max_specialists
@@ -75,6 +75,34 @@ async def test_execution_mode_profiles_apply_without_changing_review_policy(
     assert captured["policy"].verification_enabled is False
     assert captured["policy"].synthesis_enabled is True
     assert captured["policy"].deliberation_enabled is deliberation
+
+
+@pytest.mark.asyncio
+async def test_selected_specialist_count_caps_the_balanced_profile(monkeypatch, tmp_path):
+    from config import settings
+
+    monkeypatch.setattr(settings, "MEDHA_EPHEMERAL_ROOT", tmp_path / "ephemeral")
+    monkeypatch.setattr(settings, "MEDHA_PERSISTENT_ROOT", tmp_path / "persistent")
+    orchestrator = MedhaOrchestrator(
+        llm_client=GeminiClient(api_key="mock-key", client=MagicMock()),
+        max_concurrency=1,
+        execution_mode=ExecutionMode.BALANCED.value,
+    )
+    captured = {}
+
+    async def run_profile(task, **kwargs):
+        captured.update(kwargs)
+        return MedhaResult(
+            execution_id=kwargs["execution_id"],
+            task=task,
+            final_answer="answer",
+        )
+
+    orchestrator._run_task = AsyncMock(side_effect=run_profile)
+    await orchestrator._run_legacy_orchestrated_task("Use one specialist")
+
+    assert captured["max_subtasks"] == 1
+    assert captured["execution_concurrency"] == 1
 
 
 def test_frozen_plan_serialization_hash_and_loaded_copies_are_stable():
@@ -411,7 +439,11 @@ async def test_orchestrator_end_to_end_flow(tmp_path, monkeypatch):
         max_repair_iterations=1,
     )
 
-    result = await orchestrator.run_task("Design a scalable e-commerce backend")
+    events = []
+    result = await orchestrator._run_legacy_orchestrated_task(
+        "Design a scalable e-commerce backend",
+        event_callback=events.append,
+    )
 
     assert isinstance(result, MedhaResult)
     assert result.status == "SUCCESS"
@@ -422,6 +454,27 @@ async def test_orchestrator_end_to_end_flow(tmp_path, monkeypatch):
     assert len(result.claims) >= 1
     assert result.verification_report["total_claims"] >= 1
     assert result.duration_seconds >= 0.0
+    assert result.task_plan is not None
+    assert {subtask.status for subtask in result.task_plan.subtasks} == {"COMPLETED"}
+    assert result.message_history
+    event_types = {event["event_type"] for event in events}
+    assert {
+        "execution_started",
+        "planning_started",
+        "planning_completed",
+        "subtask_queued",
+        "agent_started",
+        "agent_completed",
+        "message_sent",
+        "claim_extraction_started",
+        "claim_extraction_completed",
+        "synthesis_started",
+        "synthesis_completed",
+        "execution_completed",
+    }.issubset(event_types)
+    assert "review_started" not in event_types
+    assert "repair_started" not in event_types
+    assert all(claim["status"] == "UNREVIEWED" for claim in result.claims)
 
 
 @pytest.mark.asyncio
@@ -548,7 +601,7 @@ async def test_orchestrator_failure_handling():
     gemini_client = GeminiClient(api_key="mock_key", client=mock_client)
 
     orchestrator = MedhaOrchestrator(llm_client=gemini_client)
-    result = await orchestrator.run_task("Test task failure")
+    result = await orchestrator._run_legacy_orchestrated_task("Test task failure")
 
     assert isinstance(result, MedhaResult)
     # When all specialist tasks fail, truthful status MUST be FAILED
@@ -596,7 +649,7 @@ async def test_orchestrator_all_specialists_fail_reports_failed():
     gemini_client = GeminiClient(api_key="mock_key", client=mock_client)
 
     orchestrator = MedhaOrchestrator(llm_client=gemini_client)
-    result = await orchestrator.run_task("Build fault system")
+    result = await orchestrator._run_legacy_orchestrated_task("Build fault system")
 
     assert isinstance(result, MedhaResult)
     assert result.status == "FAILED"
@@ -685,7 +738,7 @@ async def test_orchestrator_partial_failure_reports_partial_failure():
     gemini_client = GeminiClient(api_key="mock_key", client=mock_client)
 
     orchestrator = MedhaOrchestrator(llm_client=gemini_client)
-    result = await orchestrator.run_task("Multi-agent mixed outcome")
+    result = await orchestrator._run_legacy_orchestrated_task("Multi-agent mixed outcome")
 
     assert isinstance(result, MedhaResult)
     assert result.status == "PARTIAL_FAILURE"
@@ -742,7 +795,7 @@ async def test_normal_run_skips_adversarial_review_and_keeps_claims_unreviewed()
     gemini_client = GeminiClient(api_key="mock_key", client=mock_client)
 
     orchestrator = MedhaOrchestrator(llm_client=gemini_client)
-    result = await orchestrator.run_task("Kafka pipeline task")
+    result = await orchestrator._run_legacy_orchestrated_task("Kafka pipeline task")
 
     assert isinstance(result, MedhaResult)
     assert result.status == "SUCCESS"
@@ -845,7 +898,7 @@ async def test_orchestrator_registers_all_structured_claims_after_extraction_quo
         AsyncMock(return_value="Mocked final report"),
     )
 
-    result = await MedhaOrchestrator(llm_client=gemini_client).run_task("Attendance system")
+    result = await MedhaOrchestrator(llm_client=gemini_client)._run_legacy_orchestrated_task("Attendance system")
 
     assert len(result.claims) == 25
     assert {claim["originating_role"] for claim in result.claims} == {
@@ -1070,7 +1123,7 @@ async def test_deliberation_response_claim_is_registered_and_reviewed_independen
         llm_client=GeminiClient(api_key="mock_key", client=MagicMock())
     )
 
-    result = await orchestrator.run_task("Review a deliberation response claim")
+    result = await orchestrator._run_legacy_orchestrated_task("Review a deliberation response claim")
 
     assert len(result.claims) == 1
     claim = result.claims[0]
@@ -1126,7 +1179,7 @@ async def test_claim_capacity_overflow_reports_discovered_registered_and_unregis
         AsyncMock(return_value="Mocked final report"),
     )
 
-    result = await MedhaOrchestrator(llm_client=gemini_client).run_task("Small ledger task")
+    result = await MedhaOrchestrator(llm_client=gemini_client)._run_legacy_orchestrated_task("Small ledger task")
 
     assert len(result.claims) == 2
     assert result.status == "PARTIAL_FAILURE"
@@ -1167,7 +1220,7 @@ async def test_orchestrator_runs_deliberation_between_specialists_and_claim_extr
     mock_client = MagicMock()
     orchestrator = MedhaOrchestrator(llm_client=GeminiClient(api_key="mock_key", client=mock_client))
 
-    result = await orchestrator.run_task("Run orchestration deliberation integration")
+    result = await orchestrator._run_legacy_orchestrated_task("Run orchestration deliberation integration")
 
     assert events.index("specialist_execution") < events.index("deliberation")
     assert events.index("deliberation") < events.index("claim_extraction")
@@ -1212,7 +1265,7 @@ async def test_no_trigger_deliberation_does_not_downgrade_success(monkeypatch):
         llm_client=GeminiClient(api_key="mock_key", client=MagicMock())
     )
 
-    result = await orchestrator.run_task("No trigger task")
+    result = await orchestrator._run_legacy_orchestrated_task("No trigger task")
 
     assert result.status == "SUCCESS"
     assert result.deliberation_report.termination_reason == DeliberationTerminationReason.NO_RELEVANT_TRIGGER
@@ -1232,7 +1285,7 @@ async def test_completed_but_empty_specialists_skip_deliberation(monkeypatch):
         llm_client=GeminiClient(api_key="mock_key", client=MagicMock())
     )
 
-    result = await orchestrator.run_task("No usable specialist output")
+    result = await orchestrator._run_legacy_orchestrated_task("No usable specialist output")
 
     assert result.status == "SUCCESS"
     assert "coordinator_constructed" not in events
@@ -1255,7 +1308,7 @@ async def test_all_specialist_failure_skips_coordinator(monkeypatch):
         llm_client=GeminiClient(api_key="mock_key", client=MagicMock())
     )
 
-    result = await orchestrator.run_task("All specialists fail")
+    result = await orchestrator._run_legacy_orchestrated_task("All specialists fail")
 
     assert result.status == "FAILED"
     assert "coordinator_constructed" not in events
@@ -1284,7 +1337,7 @@ async def test_cancelled_specialist_execution_never_starts_deliberation(monkeypa
     )
 
     with pytest.raises(asyncio.CancelledError):
-        await orchestrator.run_task("Cancelled task")
+        await orchestrator._run_legacy_orchestrated_task("Cancelled task")
 
     assert coordinator_calls == []
 
@@ -1321,7 +1374,7 @@ async def test_coordinator_cancellation_stops_before_claim_extraction(monkeypatc
     )
 
     with pytest.raises(asyncio.CancelledError):
-        await orchestrator.run_task("Cancel during deliberation")
+        await orchestrator._run_legacy_orchestrated_task("Cancel during deliberation")
 
     assert "deliberation" in events
     assert "claim_extraction" not in events
@@ -1364,7 +1417,7 @@ async def test_incomplete_deliberation_preserves_specialist_results_and_report(
         llm_client=GeminiClient(api_key="mock_key", client=MagicMock())
     )
 
-    result = await orchestrator.run_task("Deliberation interruption")
+    result = await orchestrator._run_legacy_orchestrated_task("Deliberation interruption")
 
     assert result.status == "PARTIAL_FAILURE"
     assert f"deliberation_incomplete_{termination_reason.value.lower()}" in result.execution_status_reasons

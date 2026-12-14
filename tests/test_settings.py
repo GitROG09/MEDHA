@@ -14,6 +14,7 @@ def test_settings_load_defaults():
     assert settings.MAX_REPAIR_ITERATIONS >= 0
     assert settings.LOGS_DIR.exists()
     assert settings.MAX_OUTPUT_TOKENS_PER_CALL > 0
+    assert settings.MAX_INPUT_TOKENS_PER_TASK > 0
     assert settings.MAX_DELIBERATION_ROUNDS == 2
     assert settings.MAX_EXCHANGES_PER_CLAIM == 2
     assert settings.MAX_DELIBERATION_MESSAGES == 30
@@ -128,4 +129,12 @@ def test_validate_settings_invalid_repair_iterations(monkeypatch):
     monkeypatch.setattr(settings, "GROQ_API_KEY", "dummy_groq_key_123")
     monkeypatch.setattr(settings, "MAX_REPAIR_ITERATIONS", -1)
     with pytest.raises(ValueError, match="MAX_REPAIR_ITERATIONS cannot be negative"):
+        settings.validate_settings()
+
+
+def test_validate_settings_rejects_non_positive_input_token_limit(monkeypatch):
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "groq")
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "dummy_groq_key_123")
+    monkeypatch.setattr(settings, "MAX_INPUT_TOKENS_PER_TASK", 0)
+    with pytest.raises(ValueError, match="MAX_INPUT_TOKENS_PER_TASK must be at least 1"):
         settings.validate_settings()

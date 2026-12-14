@@ -42,7 +42,7 @@ MAX_RETRY_DELAY = float(os.getenv("MAX_RETRY_DELAY", "10.0"))
 MAX_CONCURRENT_AGENTS = int(os.getenv("MAX_CONCURRENT_AGENTS", "4"))
 MAX_PARALLEL_LLM_REQUESTS = int(os.getenv("MAX_PARALLEL_LLM_REQUESTS", "2"))
 MAX_REPAIR_ITERATIONS = int(os.getenv("MAX_REPAIR_ITERATIONS", "2"))
-EXECUTION_TIMEOUT_SECONDS = float(os.getenv("EXECUTION_TIMEOUT_SECONDS", "180.0"))
+EXECUTION_TIMEOUT_SECONDS = float(os.getenv("EXECUTION_TIMEOUT_SECONDS", "300.0"))
 MEDHA_EXECUTION_MODE = os.getenv("MEDHA_EXECUTION_MODE", "full").strip().lower()
 
 # Verification & LLM Budget Configuration
@@ -50,6 +50,7 @@ MAX_CLAIMS_PER_TASK = int(os.getenv("MAX_CLAIMS_PER_TASK", "50"))
 REVIEW_BATCH_SIZE = int(os.getenv("REVIEW_BATCH_SIZE", "5"))
 MAX_REPAIR_CLAIMS_PER_ITERATION = int(os.getenv("MAX_REPAIR_CLAIMS_PER_ITERATION", "3"))
 MAX_LLM_CALLS_PER_TASK = int(os.getenv("MAX_LLM_CALLS_PER_TASK", "25"))
+MAX_INPUT_TOKENS_PER_TASK = int(os.getenv("MAX_INPUT_TOKENS_PER_TASK", "12000"))
 MAX_OUTPUT_TOKENS_PER_CALL = int(os.getenv("MAX_OUTPUT_TOKENS_PER_CALL", "2048"))
 
 # 'strict' requires registered evidence; 'general' also accepts well-established textbook knowledge.
@@ -193,6 +194,9 @@ def validate_settings() -> bool:
 
     if MAX_LLM_CALLS_PER_TASK < 1:
         raise ValueError("MAX_LLM_CALLS_PER_TASK must be at least 1.")
+
+    if MAX_INPUT_TOKENS_PER_TASK < 1:
+        raise ValueError("MAX_INPUT_TOKENS_PER_TASK must be at least 1.")
 
     if MAX_OUTPUT_TOKENS_PER_CALL < 1:
         raise ValueError("MAX_OUTPUT_TOKENS_PER_CALL must be at least 1.")

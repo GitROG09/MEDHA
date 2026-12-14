@@ -21,6 +21,11 @@ htmlcov/
 # IDE settings
 .vscode/
 
+# React workspace build artifacts
+frontend/node_modules/
+frontend/dist/
+frontend/tsconfig.tsbuildinfo
+
 # Logs
 logs/*
 !logs/.gitkeep

@@ -56,7 +56,9 @@ async def test_run_medha_task_impl():
     assert summary["execution_id"] == "exec_123"
     assert summary["status"] == "COMPLETED"
     assert summary["final_answer"] == "Final synthesized response for MCP"
-    assert summary["verification_status"]["support_rate"] == 1.0
+    assert summary["request_count"] == 0
+    assert summary["token_usage_source"] == "unavailable"
+    assert "verification_report" not in summary
 
 
 @pytest.mark.asyncio
@@ -82,20 +84,20 @@ async def test_ephemeral_foreground_result_is_not_cached_or_written(monkeypatch,
 
 
 @pytest.mark.asyncio
-async def test_get_execution_status_and_verification_report():
-    """Verify get_execution_status and get_verification_report query cached executions."""
+async def test_get_execution_status_and_verification_unavailable():
+    """Verify basic status metadata remains available and verification is not performed."""
     sample_res = _create_sample_medha_result("exec_query_test")
     cache_execution_result(sample_res)
 
     status_data = await get_execution_status_impl("exec_query_test")
     assert status_data["execution_id"] == "exec_query_test"
     assert status_data["status"] == "COMPLETED"
-    assert len(status_data["agent_statuses"]) == 1
+    assert status_data["request_count"] == 0
+    assert status_data["token_usage_source"] == "unavailable"
 
     report_data = await get_verification_report_impl("exec_query_test")
     assert report_data["execution_id"] == "exec_query_test"
-    assert report_data["total_claims"] == 1
-    assert report_data["support_rate"] == 1.0
+    assert report_data["available"] is False
 
 
 @pytest.mark.asyncio
@@ -128,7 +130,7 @@ async def test_mcp_tool_functions_return_valid_json():
     report_json = await get_verification_report("exec_mcp_wrapper")
     report_dict = json.loads(report_json)
     assert report_dict["execution_id"] == "exec_mcp_wrapper"
-    assert report_dict["total_claims"] == 1
+    assert report_dict["available"] is False
 
     # Missing ID returns error in JSON
     missing_json = await get_execution_status("non_existent_id_404")

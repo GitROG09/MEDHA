@@ -170,7 +170,7 @@ async def test_background_status(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_verification_report_by_job_id(tmp_path):
+async def test_verification_report_by_job_id_is_unavailable(tmp_path):
     registry = ExecutionRegistry(logs_dir=tmp_path, persist_records=True)
 
     mock_orchestrator = MagicMock()
@@ -189,10 +189,7 @@ async def test_verification_report_by_job_id(tmp_path):
         registry=registry,
     )
 
-    assert report["total_claims"] == 1
-    assert report["support_rate"] == 1.0
-    assert len(report["all_claims"]) == 1
-    assert len(report["evidence"]) == 1
+    assert report["available"] is False
 
 
 @pytest.mark.asyncio
@@ -322,7 +319,7 @@ async def test_completed_result_and_interrupted_job_recover_after_restart(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_verification_report_returns_complete_payload(tmp_path):
+async def test_verification_report_does_not_read_legacy_claim_payloads(tmp_path):
     registry = ExecutionRegistry(logs_dir=tmp_path, persist_records=True)
     result = create_result()
     result.verification_report.update({
@@ -340,27 +337,18 @@ async def test_verification_report_returns_complete_payload(tmp_path):
     await wait_for_status(registry, submitted["job_id"], "COMPLETED")
     report = await get_verification_report_impl(submitted["job_id"], registry=registry)
 
-    assert report["accepted_claims"]
-    assert report["unverifiable_claims"]
-    assert report["unreviewed_claims"]
-    assert report["needs_revision_claims"]
-    assert report["repair_history"]
-    assert report["review_decisions"]
-    assert report["evidence"]
+    assert report["available"] is False
+    assert "not performed" in report["message"]
 
 
 @pytest.mark.asyncio
 async def test_tool_option_validation(tmp_path):
     registry = ExecutionRegistry(logs_dir=tmp_path, persist_records=True)
-    invalid_background = await start_medha_task_impl(
-        "valid task",
-        max_concurrency=0,
-        registry=registry,
-    )
+    with pytest.raises(TypeError):
+        await start_medha_task_impl("valid task", max_concurrency=0, registry=registry)
     invalid_sync = await run_medha_task_impl(
-        "valid task",
-        max_repair_iterations=-1,
+        "   ",
     )
 
-    assert invalid_background["status"] == "REJECTED"
     assert invalid_sync["status"] == "FAILED"
+    assert "empty" in invalid_sync["error"].lower()

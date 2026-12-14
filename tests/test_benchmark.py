@@ -401,7 +401,8 @@ async def test_benchmark_evaluator_run(tmp_path):
         final_answer="MEDHA verified answer discussing leader leases, heartbeat verification, and quorum partitions",
         status="SUCCESS",
         duration_seconds=8.0,
-        token_usage={"total_tokens": 1200, "total_requests": 6},
+        token_usage=1200,
+        request_count=6,
         claims=[{"claim_id": "c1", "claim_text": "Claim 1", "status": "SUPPORTED"}],
         verification_report={
             "total_claims": 2,

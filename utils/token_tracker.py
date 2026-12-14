@@ -75,6 +75,31 @@ class ProviderCallRecorder:
         if isinstance(response_revision, str) and response_revision.strip():
             self.record.model_version = response_revision.strip()
             self.record.model_version_source = "provider_response"
+        usage = getattr(response, "usage_metadata", None) or getattr(response, "usage", None)
+        if usage is None:
+            return
+
+        def token_value(*names: str) -> Optional[int]:
+            for name in names:
+                value = getattr(usage, name, None)
+                if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                    return value
+            return None
+
+        input_tokens = token_value("prompt_token_count", "prompt_tokens", "input_tokens")
+        output_tokens = token_value(
+            "candidates_token_count",
+            "completion_tokens",
+            "output_tokens",
+        )
+        total_tokens = token_value("total_token_count", "total_tokens")
+        if total_tokens is None and input_tokens is not None and output_tokens is not None:
+            total_tokens = input_tokens + output_tokens
+        if any(value is not None for value in (input_tokens, output_tokens, total_tokens)):
+            self.record.input_tokens = input_tokens
+            self.record.output_tokens = output_tokens
+            self.record.total_tokens = total_tokens
+            self.record.token_usage_source = "provider_reported"
 
     def finish(self, status: ProviderCallStatus, error: Optional[BaseException] = None) -> None:
         if not self.enabled:

@@ -1,5 +1,6 @@
 from unittest.mock import AsyncMock, MagicMock
 import pytest
+from pydantic import ValidationError
 
 from agents.analyst_agent import AnalystAgent
 from agents.research_agent import ResearchAgent
@@ -209,6 +210,21 @@ async def test_specialist_preserves_nested_findings():
     ]
 
 
+def test_specialist_prompt_bounds_structured_output_size():
+    prompt = _create_test_specialist(MagicMock())._build_execution_prompt()
+
+    assert "at most 650 words" in prompt
+    assert "at most 8 concise items" in prompt
+    assert "Do not repeat" in prompt
+
+
+def test_specialist_output_schema_enforces_response_bounds():
+    with pytest.raises(ValidationError):
+        SpecialistOutputSchema(deliverable="x" * 8001)
+    with pytest.raises(ValidationError):
+        SpecialistOutputSchema(deliverable="Concise", findings=["finding"] * 9)
+
+
 @pytest.mark.asyncio
 async def test_specialist_uses_one_schema_correction_before_fallback():
     mock_client = MagicMock()
@@ -228,7 +244,7 @@ async def test_specialist_uses_one_schema_correction_before_fallback():
     assert response.content == "Corrected output"
     assert response.findings == ["Retained finding"]
     assert mock_client.generate_structured.await_count == 2
-    assert mock_client.generate_structured.await_args.kwargs["max_retries"] == 0
+    assert mock_client.generate_structured.await_args.kwargs["max_retries"] == 1
     mock_client.generate_text.assert_not_awaited()
 
 
@@ -250,6 +266,7 @@ async def test_specialist_fallback_parses_markdown_fenced_json():
     assert response.content == "Recovered"
     assert response.findings == ["Privacy finding"]
     mock_client.generate_text.assert_awaited_once()
+    assert mock_client.generate_text.await_args.kwargs["max_retries"] == 1
 
 
 @pytest.mark.asyncio

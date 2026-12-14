@@ -1,7 +1,8 @@
 import asyncio
+import math
 import time
 from contextlib import asynccontextmanager
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 
 from communication.message_bus import MessageBus
@@ -22,6 +23,7 @@ from core.planner import TaskPlanner
 from core.workflow import WorkflowState, WorkflowTracker
 from models.execution_policy import ExecutionMode, OrchestrationPolicy, get_execution_mode_profile
 from models.deliberation_models import DeliberationReport, DeliberationTerminationReason
+from models.execution_events import ExecutionEvent, ExecutionEventType
 from models.frozen_plan import FrozenTaskPlan
 from models.provider_call import AccountingContext, AccountingSnapshot, ProviderCallRecord
 from models.schemas import BaseSchema, ClaimStatus, EvidenceSourceType, TaskStatus
@@ -30,7 +32,13 @@ from models.verification_models import Claim, Evidence, RepairAttempt, ReviewFee
 from utils.helpers import generate_id, utcnow_iso
 from utils.logger import ExecutionRecord, get_logger
 from utils.privacy import active_storage_mode, current_storage_mode, storage_mode_context
-from utils.retry import LLMBudgetExceededError, LLMQuotaExhaustedError
+from utils.retry import (
+    LLMBudgetExceededError,
+    LLMAuthError,
+    LLMQuotaExhaustedError,
+    LLMServerError,
+    LLMTimeoutError,
+)
 from utils.token_tracker import TokenTracker
 from storage.workspace import CleanupResult, ExecutionWorkspace, ExecutionWorkspaceManager
 from verification.adversarial_reviewer import AdversarialReviewer
@@ -39,6 +47,36 @@ from verification.evidence_ledger import EvidenceLedger
 from verification.repair_engine import RepairEngine
 
 logger = get_logger("orchestrator")
+
+
+def _estimate_token_count(text: str) -> int:
+    """Conservative local estimate; provider-reported usage remains authoritative."""
+    return math.ceil(len(text.encode("utf-8")) / 4) if text else 0
+
+
+def _emit_execution_event(
+    callback: Optional[Callable[[Dict[str, Any]], None]],
+    execution_id: str,
+    event_type: ExecutionEventType,
+    entity_id: Optional[str] = None,
+    agent_id: Optional[str] = None,
+    subtask_id: Optional[str] = None,
+    details: Optional[Dict[str, Any]] = None,
+) -> None:
+    if callback is None:
+        return
+    try:
+        event = ExecutionEvent(
+            execution_id=execution_id,
+            event_type=event_type,
+            entity_id=entity_id,
+            agent_id=agent_id,
+            subtask_id=subtask_id,
+            details=details or {},
+        )
+        callback(event.model_dump(mode="json"))
+    except Exception:
+        logger.warning("Execution event callback failed.")
 
 
 def _format_deliberation_context(report: Optional[DeliberationReport]) -> str:
@@ -108,7 +146,19 @@ class MedhaResult(BaseSchema):
     execution_id: str
     task: str
     final_answer: str
+    provider: str = "unknown"
+    model: Optional[str] = None
+    request_count: int = 0
+    retry_count: int = 0
+    input_tokens: Optional[int] = None
+    output_tokens: Optional[int] = None
+    token_usage: Optional[int] = None
+    token_usage_source: Literal[
+        "provider_reported", "partially_reported", "estimated", "unavailable"
+    ] = "unavailable"
     plan_artifact: Optional[FrozenTaskPlan] = None
+    task_plan: Optional[TaskPlan] = None
+    message_history: List[Dict[str, Any]] = Field(default_factory=list)
     accounting: Optional[AccountingSnapshot] = None
     provider_call_records: List[ProviderCallRecord] = Field(default_factory=list)
     provider_call_records_dropped: int = 0
@@ -379,6 +429,298 @@ class MedhaOrchestrator:
             storage_mode=storage_mode,
         )
 
+    @staticmethod
+    def _single_pass_usage(
+        provider_calls: List[ProviderCallRecord],
+        estimated_input_tokens: int,
+        answer: Optional[str],
+    ) -> Dict[str, Any]:
+        reported_calls = [
+            call for call in provider_calls
+            if call.token_usage_source == "provider_reported" and call.total_tokens is not None
+        ]
+        if reported_calls:
+            input_values = [call.input_tokens for call in reported_calls]
+            output_values = [call.output_tokens for call in reported_calls]
+            return {
+                "input_tokens": sum(input_values) if all(value is not None for value in input_values) else None,
+                "output_tokens": sum(output_values) if all(value is not None for value in output_values) else None,
+                "token_usage": sum(call.total_tokens or 0 for call in reported_calls),
+                "token_usage_source": (
+                    "provider_reported" if len(reported_calls) == len(provider_calls) else "partially_reported"
+                ),
+            }
+        if not provider_calls:
+            return {
+                "input_tokens": estimated_input_tokens or None,
+                "output_tokens": None,
+                "token_usage": None,
+                "token_usage_source": "estimated" if estimated_input_tokens else "unavailable",
+            }
+        estimated_output_tokens = _estimate_token_count(answer or "") if answer is not None else 0
+        return {
+            "input_tokens": estimated_input_tokens,
+            "output_tokens": estimated_output_tokens if answer is not None else None,
+            "token_usage": estimated_input_tokens + estimated_output_tokens,
+            "token_usage_source": "estimated",
+        }
+
+    async def _run_single_pass_task(
+        self,
+        user_input: str,
+        documents: Optional[List[str]] = None,
+        source_urls: Optional[List[str]] = None,
+        storage_mode: Optional[str] = None,
+        allowed_document_root: Optional[str] = None,
+        diagnostics_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+        execution_id: Optional[str] = None,
+        event_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> MedhaResult:
+        execution_id = execution_id or generate_id("exec")
+        mode = (storage_mode or active_storage_mode() or self.storage_mode).strip().lower()
+        started = time.perf_counter()
+        execution_record = ExecutionRecord(execution_id=execution_id, task_description=user_input or "")
+        workspace: Optional[ExecutionWorkspace] = None
+        result: Optional[MedhaResult] = None
+        diagnostics_emitted = False
+        retrieval_diagnostics: List[str] = []
+        prompt = (user_input or "").strip()
+        system_instruction = (
+            "You are MEDHA, a focused assistant. Answer the user's task directly in one response. "
+            "Do not invent statistics, citations, datasets, or external sources. Distinguish supplied evidence, "
+            "reasoning, assumptions, and recommendations; state what is missing when needed. "
+            "Do not claim independent verification."
+        )
+        estimated_input_tokens = 0
+        provider = getattr(
+            self.client,
+            "provider_name",
+            self.client.__class__.__name__.removesuffix("Client").lower(),
+        )
+        model = getattr(self.client, "default_model", None)
+        _emit_execution_event(event_callback, execution_id, ExecutionEventType.EXECUTION_STARTED)
+
+        try:
+            async with self._execution_workspace(execution_id, storage_mode=mode) as workspace:
+                try:
+                    if not prompt:
+                        raise ValueError("Task description cannot be empty.")
+
+                    retriever, retrieval_diagnostics = await self._build_retriever(
+                        workspace,
+                        documents,
+                        source_urls,
+                        allowed_document_root=allowed_document_root,
+                    )
+                    if retriever is not None:
+                        try:
+                            chunks = await retriever.retrieve(prompt)
+                            if chunks:
+                                excerpts = [item.to_evidence_dict() for item in chunks]
+                                source_context = "\n\n".join(
+                                    f"Source: {item.get('source_reference', 'reference unavailable')}\n"
+                                    f"Evidence ID: {item.get('chunk_id', item.get('source_id', 'unknown'))}\n"
+                                    f"Excerpt: {item.get('supporting_content', '')}"
+                                    for item in excerpts
+                                )
+                                prompt += (
+                                    "\n\nSUPPLIED SOURCE EXCERPTS (context, not independent verification):\n"
+                                    + source_context
+                                )
+                        except Exception as error:
+                            retrieval_diagnostics.append(
+                                f"Source retrieval failed ({type(error).__name__})."
+                            )
+                    if retrieval_diagnostics:
+                        prompt += (
+                            "\n\nSource retrieval was incomplete. Do not claim to have used sources "
+                            "that are not present above."
+                        )
+
+                    estimated_input_tokens = _estimate_token_count(system_instruction + "\n" + prompt)
+                    if estimated_input_tokens > settings.MAX_INPUT_TOKENS_PER_TASK:
+                        raise LLMBudgetExceededError(
+                            "Estimated input size exceeds MAX_INPUT_TOKENS_PER_TASK "
+                            f"({estimated_input_tokens}/{settings.MAX_INPUT_TOKENS_PER_TASK})."
+                        )
+
+                    remaining_seconds = self.timeout_seconds - (time.perf_counter() - started)
+                    if remaining_seconds <= 0:
+                        raise TimeoutError("Execution deadline expired before generation started.")
+
+                    _emit_execution_event(event_callback, execution_id, ExecutionEventType.GENERATION_STARTED)
+                    with self.tracker.call_context(execution_id=execution_id, stage="generation"):
+                        with self.tracker.operation("generation"):
+                            answer = await asyncio.wait_for(
+                                self.client.generate_text(
+                                    prompt=prompt,
+                                    system_instruction=system_instruction,
+                                    temperature=settings.TEMPERATURE,
+                                    timeout_seconds=settings.PROVIDER_REQUEST_TIMEOUT_SECONDS,
+                                    max_retries=settings.MAX_RETRIES,
+                                    max_tokens=settings.MAX_OUTPUT_TOKENS_PER_CALL,
+                                ),
+                                timeout=remaining_seconds,
+                            )
+
+                    provider_calls = self.tracker.get_provider_call_records(execution_id)
+                    usage = self._single_pass_usage(provider_calls, estimated_input_tokens, answer)
+                    result = MedhaResult(
+                        execution_id=execution_id,
+                        task=user_input,
+                        final_answer=answer,
+                        provider=provider,
+                        model=model,
+                        request_count=len(provider_calls),
+                        retry_count=sum(1 for call in provider_calls if call.retry_number > 0),
+                        **usage,
+                        status="PARTIAL_FAILURE" if retrieval_diagnostics else "SUCCESS",
+                        execution_status_reasons=["retrieval_incomplete"] if retrieval_diagnostics else [],
+                        execution_mode="single_pass",
+                        duration_seconds=round(time.perf_counter() - started, 3),
+                        provider_call_records=provider_calls,
+                        provider_call_records_dropped=self.tracker.get_provider_call_records_dropped(),
+                        retrieval_diagnostics=retrieval_diagnostics,
+                        verification_report={
+                            "status": "NOT_PERFORMED",
+                            "summary_message": "Verification is not performed in single-pass mode.",
+                            "support_rate": None,
+                        },
+                        storage_mode=mode,
+                    )
+                    _emit_execution_event(
+                        event_callback,
+                        execution_id,
+                        ExecutionEventType.GENERATION_COMPLETED,
+                        details={"request_count": result.request_count},
+                    )
+                except asyncio.CancelledError:
+                    execution_record.record_error(component="generation", message="Execution cancelled.")
+                    execution_record.metadata["provider_calls"] = [
+                        call.model_dump(mode="json")
+                        for call in self.tracker.get_provider_call_records(execution_id)
+                    ]
+                    execution_record.finish(status="CANCELLED")
+                    execution_record.save(persistent=mode == "persistent")
+                    raise
+                except Exception as error:
+                    provider_calls = self.tracker.get_provider_call_records(execution_id)
+                    usage = self._single_pass_usage(provider_calls, estimated_input_tokens, None)
+                    result = self._execution_failure_result(execution_id, user_input, error, mode)
+                    if isinstance(error, (ValueError, LLMBudgetExceededError)):
+                        safe_error = str(error)
+                    elif isinstance(error, LLMQuotaExhaustedError):
+                        safe_error = "The selected provider quota is exhausted."
+                    elif isinstance(error, LLMAuthError):
+                        safe_error = "The selected provider rejected authentication."
+                    elif isinstance(error, (LLMTimeoutError, TimeoutError, asyncio.TimeoutError)):
+                        safe_error = "The execution or provider request timed out."
+                    elif isinstance(error, LLMServerError):
+                        safe_error = "The provider remained unavailable after bounded retries."
+                    else:
+                        safe_error = f"Generation failed ({type(error).__name__})."
+                    result.error = safe_error
+                    result.final_answer = f"# Generation Failure\n\n{safe_error}"
+                    result.provider = provider
+                    result.model = model
+                    result.request_count = len(provider_calls)
+                    result.retry_count = sum(1 for call in provider_calls if call.retry_number > 0)
+                    result.input_tokens = usage["input_tokens"]
+                    result.output_tokens = usage["output_tokens"]
+                    result.token_usage = usage["token_usage"]
+                    result.token_usage_source = usage["token_usage_source"]
+                    result.execution_mode = "single_pass"
+                    result.duration_seconds = round(time.perf_counter() - started, 3)
+                    result.provider_call_records = provider_calls
+                    result.provider_call_records_dropped = self.tracker.get_provider_call_records_dropped()
+                    result.retrieval_diagnostics = retrieval_diagnostics
+                    execution_record.record_error(
+                        component="generation",
+                        message=f"{type(error).__name__}.",
+                    )
+
+                if result is None:
+                    result = self._execution_failure_result(
+                        execution_id,
+                        user_input,
+                        RuntimeError("No execution result was produced."),
+                        mode,
+                    )
+                execution_record.metadata.update({
+                    "provider": result.provider,
+                    "model": result.model,
+                    "execution_mode": result.execution_mode,
+                    "request_count": result.request_count,
+                    "retry_count": result.retry_count,
+                    "input_tokens": result.input_tokens,
+                    "output_tokens": result.output_tokens,
+                    "token_usage": result.token_usage,
+                    "token_usage_source": result.token_usage_source,
+                    "provider_calls": [
+                        call.model_dump(mode="json") for call in result.provider_call_records
+                    ],
+                    "final_answer": result.final_answer,
+                })
+                execution_record.finish(status=result.status)
+                execution_record.save(persistent=mode == "persistent")
+                self._emit_diagnostics_callback(
+                    diagnostics_callback,
+                    result,
+                    self.tracker,
+                    execution_id,
+                )
+                diagnostics_emitted = True
+        except asyncio.CancelledError:
+            self._emit_diagnostics_callback(
+                diagnostics_callback,
+                None,
+                self.tracker,
+                execution_id,
+                interrupted=True,
+                diagnostic_phase="after_cleanup",
+                cleanup_result=workspace.cleanup_result if workspace else None,
+            )
+            _emit_execution_event(
+                event_callback,
+                execution_id,
+                ExecutionEventType.EXECUTION_CANCELLED,
+                details={"status": "CANCELLED"},
+            )
+            raise
+        except Exception as error:
+            result = self._execution_failure_result(execution_id, user_input, error, mode)
+
+        if result is None:
+            result = self._execution_failure_result(
+                execution_id,
+                user_input,
+                RuntimeError("No execution result was produced."),
+                mode,
+            )
+        result.execution_mode = "single_pass"
+        self._attach_tracker_diagnostics(result, self.tracker, execution_id)
+        if not diagnostics_emitted:
+            self._emit_diagnostics_callback(
+                diagnostics_callback,
+                result,
+                self.tracker,
+                execution_id,
+            )
+        self._apply_cleanup_result(result, workspace.cleanup_result if workspace else None)
+        result.storage_mode = mode
+        _emit_execution_event(
+            event_callback,
+            execution_id,
+            ExecutionEventType.EXECUTION_FAILED if result.status == "FAILED" else ExecutionEventType.EXECUTION_COMPLETED,
+            details={
+                "status": result.status,
+                "duration_seconds": result.duration_seconds,
+                "request_count": result.request_count,
+                "retry_count": result.retry_count,
+            },
+        )
+        return result
+
     async def run_task(
         self,
         user_input: str,
@@ -387,14 +729,42 @@ class MedhaOrchestrator:
         storage_mode: Optional[str] = None,
         allowed_document_root: Optional[str] = None,
         diagnostics_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+        execution_id: Optional[str] = None,
+        event_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> MedhaResult:
-        execution_id = generate_id("exec")
+        return await self._run_single_pass_task(
+            user_input=user_input,
+            documents=documents,
+            source_urls=source_urls,
+            storage_mode=storage_mode,
+            allowed_document_root=allowed_document_root,
+            diagnostics_callback=diagnostics_callback,
+            execution_id=execution_id,
+            event_callback=event_callback,
+        )
+
+    async def _run_legacy_orchestrated_task(
+        self,
+        user_input: str,
+        documents: Optional[List[str]] = None,
+        source_urls: Optional[List[str]] = None,
+        storage_mode: Optional[str] = None,
+        allowed_document_root: Optional[str] = None,
+        diagnostics_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+        execution_id: Optional[str] = None,
+        event_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> MedhaResult:
+        execution_id = execution_id or generate_id("exec")
         mode = (storage_mode or active_storage_mode() or self.storage_mode).strip().lower()
         result: Optional[MedhaResult] = None
         workspace: Optional[ExecutionWorkspace] = None
         diagnostics_emitted = False
         profile = self.execution_mode_profile
-        max_subtasks = profile.max_specialists if profile.max_specialists is not None else self.max_concurrency
+        max_subtasks = (
+            min(self.max_concurrency, profile.max_specialists)
+            if profile.max_specialists is not None
+            else self.max_concurrency
+        )
         execution_concurrency = (
             min(self.max_concurrency, profile.specialist_concurrency_cap)
             if profile.specialist_concurrency_cap is not None
@@ -405,6 +775,7 @@ class MedhaOrchestrator:
             if profile.repair_iterations is not None
             else self.max_repair_iterations
         )
+        _emit_execution_event(event_callback, execution_id, ExecutionEventType.EXECUTION_STARTED)
         try:
             async with self._execution_workspace(execution_id, storage_mode=mode) as workspace:
                 try:
@@ -424,6 +795,7 @@ class MedhaOrchestrator:
                             max_subtasks=max_subtasks,
                             execution_concurrency=execution_concurrency,
                             max_repair_iterations=repair_iterations,
+                            event_callback=event_callback,
                         )
                 except asyncio.CancelledError:
                     self._emit_diagnostics_callback(
@@ -461,6 +833,12 @@ class MedhaOrchestrator:
                 diagnostic_phase="after_cleanup",
                 cleanup_result=workspace.cleanup_result if workspace else None,
             )
+            _emit_execution_event(
+                event_callback,
+                execution_id,
+                ExecutionEventType.EXECUTION_CANCELLED,
+                details={"status": "CANCELLED"},
+            )
             raise
         except Exception as error:
             result = self._execution_failure_result(execution_id, user_input, error, mode)
@@ -479,6 +857,17 @@ class MedhaOrchestrator:
             )
         self._apply_cleanup_result(result, workspace.cleanup_result if workspace else None)
         result.storage_mode = mode
+        terminal_event = (
+            ExecutionEventType.EXECUTION_FAILED
+            if result.status == "FAILED"
+            else ExecutionEventType.EXECUTION_COMPLETED
+        )
+        _emit_execution_event(
+            event_callback,
+            execution_id,
+            terminal_event,
+            details={"status": result.status, "duration_seconds": result.duration_seconds},
+        )
         return result
 
     async def prepare_frozen_plan(
@@ -652,6 +1041,7 @@ class MedhaOrchestrator:
         max_subtasks: Optional[int] = None,
         execution_concurrency: Optional[int] = None,
         max_repair_iterations: Optional[int] = None,
+        event_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> MedhaResult:
         """Execute the end-to-end evidence-driven multi-agent lifecycle for a given user task."""
         policy = policy or OrchestrationPolicy()
@@ -680,6 +1070,8 @@ class MedhaOrchestrator:
         retrieval_diagnostics = list(retrieval_diagnostics or [])
         deliberation_report: Optional[DeliberationReport] = None
         plan_artifact = frozen_plan
+        plan: Optional[TaskPlan] = None
+        message_bus: Optional[MessageBus] = None
         agent_factory = AgentFactory(llm_client=self.client)
 
         try:
@@ -687,6 +1079,7 @@ class MedhaOrchestrator:
             # Stage 1: DYNAMIC TASK PLANNING & SPECIALIST IDENTIFICATION
             # -------------------------------------------------------------
             workflow.transition_to(WorkflowState.PLANNING)
+            _emit_execution_event(event_callback, execution_id, ExecutionEventType.PLANNING_STARTED)
             if frozen_plan is None:
                 planner = TaskPlanner(llm_client=self.planner_client)
                 with self.tracker.operation("planning"):
@@ -696,6 +1089,24 @@ class MedhaOrchestrator:
                     )
             else:
                 plan = frozen_plan.load_plan(user_input)
+            _emit_execution_event(
+                event_callback,
+                execution_id,
+                ExecutionEventType.PLANNING_COMPLETED,
+                details={
+                    "subtasks": [
+                        {
+                            "id": subtask.id,
+                            "role": subtask.role,
+                            "objective": subtask.objective,
+                            "instructions": subtask.instructions,
+                            "expected_output": subtask.expected_output,
+                            "dependencies": list(subtask.dependencies),
+                        }
+                        for subtask in plan.subtasks
+                    ]
+                },
+            )
             if plan_artifact is not None:
                 exec_record.metadata["frozen_plan"] = plan_artifact.model_dump(mode="json")
 
@@ -706,7 +1117,7 @@ class MedhaOrchestrator:
                 WorkflowState.EXECUTING_SUBTASKS,
                 details={"planned_subtasks": [s.role for s in plan.subtasks]},
             )
-            message_bus = MessageBus()
+            message_bus = MessageBus(event_callback=event_callback)
             shared_context = SharedContext(task_id=execution_id, task_description=user_input)
 
             execution_engine = ExecutionEngine(
@@ -722,7 +1133,14 @@ class MedhaOrchestrator:
                     task_id=execution_id,
                     execution_policy=policy.execution,
                     retriever=retriever,
+                    event_callback=event_callback,
                 )
+
+            task_results_by_subtask = {result.subtask_id: result for result in task_results}
+            for subtask in plan.subtasks:
+                task_result = task_results_by_subtask.get(subtask.id)
+                if task_result is not None:
+                    subtask.status = task_result.status
 
             # Log agent activity to execution record
             for r in task_results:
@@ -870,6 +1288,7 @@ class MedhaOrchestrator:
                         execution_status = "PARTIAL_FAILURE"
 
             workflow.transition_to(WorkflowState.EXTRACTING_CLAIMS)
+            _emit_execution_event(event_callback, execution_id, ExecutionEventType.CLAIM_EXTRACTION_STARTED)
             claim_extractor = ClaimExtractor(llm_client=self.client)
             extraction_interruption: Optional[Exception] = None
             temporary_claim_ids: Dict[str, str] = {}
@@ -1081,6 +1500,13 @@ class MedhaOrchestrator:
             if deliberation_report is not None:
                 exec_record.metadata["deliberation_report"] = deliberation_report.model_dump(mode="json")
 
+            _emit_execution_event(
+                event_callback,
+                execution_id,
+                ExecutionEventType.CLAIM_EXTRACTION_COMPLETED,
+                details={"claims_registered": len(await ledger.get_all_claims())},
+            )
+
             if claim_extraction_errors:
                 status_reasons.append("claim_extraction_incomplete")
                 execution_notices.append("Claim extraction diagnostics: " + " | ".join(claim_extraction_errors))
@@ -1113,6 +1539,7 @@ class MedhaOrchestrator:
                 # Stages 4 and 5: audit and repair, with quota protection.
                 try:
                     workflow.transition_to(WorkflowState.AUDITING_CLAIMS)
+                    _emit_execution_event(event_callback, execution_id, ExecutionEventType.REVIEW_STARTED)
                     with self.tracker.operation("verification"):
                         reviewer_agent = agent_factory.create_reviewer()
                         reviewer = AdversarialReviewer(reviewer_agent=reviewer_agent, llm_client=self.client)
@@ -1121,8 +1548,15 @@ class MedhaOrchestrator:
                             task_context=user_input,
                             deliberation_context=_format_deliberation_context(deliberation_report),
                         )
+                        _emit_execution_event(
+                            event_callback,
+                            execution_id,
+                            ExecutionEventType.REVIEW_COMPLETED,
+                            details={"decisions": len(review_feedbacks)},
+                        )
 
                         workflow.transition_to(WorkflowState.REPAIRING_CLAIMS)
+                        _emit_execution_event(event_callback, execution_id, ExecutionEventType.REPAIR_STARTED)
                         repair_engine = RepairEngine(
                             max_repair_iterations=max_repair_iterations,
                             llm_client=self.client,
@@ -1132,6 +1566,12 @@ class MedhaOrchestrator:
                             reviewer=reviewer,
                             agent_factory=agent_factory,
                             task_context=user_input,
+                        )
+                        _emit_execution_event(
+                            event_callback,
+                            execution_id,
+                            ExecutionEventType.REPAIR_COMPLETED,
+                            details={"attempts": len(repair_attempts)},
                         )
                 except (LLMQuotaExhaustedError, LLMBudgetExceededError) as quota_err:
                     status_reasons.append(
@@ -1213,6 +1653,7 @@ class MedhaOrchestrator:
                 )
             else:
                 synthesizer = agent_factory.create_synthesizer()
+                _emit_execution_event(event_callback, execution_id, ExecutionEventType.SYNTHESIS_STARTED)
                 with self.tracker.operation("synthesis"):
                     final_answer = await synthesizer.synthesize(
                         task_description=user_input,
@@ -1223,6 +1664,7 @@ class MedhaOrchestrator:
                         deliberation_report=deliberation_report,
                         review_performed=policy.verification_enabled,
                     )
+                _emit_execution_event(event_callback, execution_id, ExecutionEventType.SYNTHESIS_COMPLETED)
 
             if execution_status == "FAILED":
                 workflow.fail("Execution produced no successful specialist deliverables.")
@@ -1257,6 +1699,8 @@ class MedhaOrchestrator:
             # Finalize execution record and save structured log
             exec_record.metadata["final_answer"] = final_answer
             exec_record.metadata["execution_status_reasons"] = list(dict.fromkeys(status_reasons))
+            if plan is not None:
+                exec_record.metadata["task_plan"] = plan.model_dump(mode="json")
             exec_record.finish(status=execution_status)
             exec_record.save()
 
@@ -1272,6 +1716,12 @@ class MedhaOrchestrator:
                 task=user_input,
                 final_answer=final_answer,
                 plan_artifact=plan_artifact,
+                task_plan=plan,
+                message_history=(
+                    [message.model_dump(mode="json") for message in message_bus.get_history(task_id=execution_id)]
+                    if message_bus is not None
+                    else []
+                ),
                 accounting=accounting_snapshot,
                 provider_call_records=provider_call_records,
                 status=execution_status,
@@ -1344,6 +1794,12 @@ class MedhaOrchestrator:
                 task=user_input,
                 final_answer=f"# Execution Error\n\nMEDHA encountered an error during task processing: {e}",
                 plan_artifact=plan_artifact,
+                task_plan=plan,
+                message_history=(
+                    [message.model_dump(mode="json") for message in message_bus.get_history(task_id=execution_id)]
+                    if message_bus is not None
+                    else []
+                ),
                 accounting=accounting_snapshot,
                 provider_call_records=provider_call_records,
                 status="FAILED",

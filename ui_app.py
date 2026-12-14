@@ -8,15 +8,16 @@ import streamlit as st
 from config import settings
 from core.llm_client import create_llm_client
 from core.orchestrator import MedhaOrchestrator
+from models.execution_policy import get_execution_mode_profile
 from utils.token_tracker import TokenTracker
 
 
-MODE_PRESETS = {"Lite": "lite", "Balanced": "balanced", "Full": "full"}
 PROVIDER_LABELS = {
     "groq": "Groq",
     "gemini": "Gemini",
     "groq_gemini": "Groq planning + Gemini execution",
 }
+MODE_LABELS = {"lite": "Lite", "balanced": "Balanced", "full": "Advanced"}
 
 
 def configured_model(provider: str) -> str:
@@ -46,36 +47,45 @@ def provider_ready(provider: str) -> tuple[bool, str]:
     raise ValueError(f"Unsupported UI provider: {provider}")
 
 
-def providers_for_selection(provider: str) -> tuple[str, ...]:
-    if provider == "groq_gemini":
-        return ("groq", "gemini")
-    return (provider,)
-
-
 def create_pipeline_clients(provider: str) -> tuple[Any, Any]:
     tracker = TokenTracker(name=f"medha_ui_{provider}")
-    providers = providers_for_selection(provider)
-    planner_client = create_llm_client(provider=providers[0], token_tracker=tracker)
-    if len(providers) == 1:
-        return planner_client, planner_client
-    return planner_client, create_llm_client(provider=providers[1], token_tracker=tracker)
+    if provider == "groq_gemini":
+        planner_client = create_llm_client(provider="groq", token_tracker=tracker)
+        execution_client = create_llm_client(provider="gemini", token_tracker=tracker)
+        return planner_client, execution_client
+    client = create_llm_client(provider=provider, token_tracker=tracker)
+    return client, client
 
 
 def run_project_task(
     task: str,
     provider: str,
-    mode: str,
-    concurrency: int,
     uploads: list[Any],
     source_urls: list[str],
+    max_specialists: int | None = None,
+    execution_mode: str | None = None,
 ) -> dict[str, Any]:
     planner_client, execution_client = create_pipeline_clients(provider)
+    orchestrator_kwargs = {
+        "llm_client": execution_client,
+        "planner_client": planner_client if provider == "groq_gemini" else None,
+        "storage_mode": "ephemeral",
+    }
+    if provider == "groq_gemini":
+        execution_mode = execution_mode or settings.MEDHA_EXECUTION_MODE
+        profile_limit = get_execution_mode_profile(execution_mode).max_specialists
+        specialist_limit = min(
+            max(1, int(settings.MAX_CONCURRENT_AGENTS)),
+            profile_limit if profile_limit is not None else settings.MAX_CONCURRENT_AGENTS,
+        )
+        if max_specialists is None:
+            max_specialists = min(3, specialist_limit)
+        if not 1 <= max_specialists <= specialist_limit:
+            raise ValueError("The requested specialist count exceeds the backend limit.")
+        orchestrator_kwargs["max_concurrency"] = max_specialists
+        orchestrator_kwargs["execution_mode"] = execution_mode
     orchestrator = MedhaOrchestrator(
-        llm_client=execution_client,
-        planner_client=planner_client,
-        max_concurrency=concurrency,
-        storage_mode="ephemeral",
-        execution_mode=mode,
+        **orchestrator_kwargs,
     )
 
     with tempfile.TemporaryDirectory(prefix="medha-ui-") as temporary_root:
@@ -86,8 +96,13 @@ def run_project_task(
             document_path.write_bytes(upload.getvalue())
             document_paths.append(str(document_path))
 
+        run = (
+            orchestrator._run_legacy_orchestrated_task
+            if provider == "groq_gemini"
+            else orchestrator.run_task
+        )
         result = asyncio.run(
-            orchestrator.run_task(
+            run(
                 user_input=task,
                 documents=document_paths,
                 source_urls=source_urls,
@@ -95,7 +110,18 @@ def run_project_task(
                 allowed_document_root=temporary_root,
             )
         )
-    return result.model_dump(mode="json")
+    result_data = result.model_dump(mode="json")
+    result_data["provider"] = provider
+    result_data["model"] = configured_model(provider)
+    result_data["execution_kind"] = "multi_agent" if provider == "groq_gemini" else "single_pass"
+    if provider == "groq_gemini":
+        result_data["execution_mode"] = execution_mode
+        provider_calls = result_data.get("provider_call_records") or []
+        result_data["request_count"] = len(provider_calls)
+        result_data["retry_count"] = sum(
+            1 for call in provider_calls if (call.get("retry_number") or 0) > 0
+        )
+    return result_data
 
 
 def render_run(result: dict[str, Any]) -> None:
@@ -103,45 +129,37 @@ def render_run(result: dict[str, Any]) -> None:
     st.markdown(f"### Execution `{result['execution_id']}`")
     status = result.get("status", "UNKNOWN")
     if status == "SUCCESS":
-        st.success(f"{status} · {result.get('execution_mode', '').title()} mode")
+        mode = MODE_LABELS.get(result.get("execution_mode"), "Orchestrated")
+        description = f"{mode} orchestration" if result.get("execution_kind") == "multi_agent" else "single-pass generation"
+        st.success(f"{status} · {description}")
     elif status == "FAILED":
         st.error(f"{status} · {result.get('error') or 'The execution did not complete.'}")
     else:
-        st.warning(f"{status} · Some execution stages may not have completed.")
+        st.warning(f"{status} · Source retrieval or generation may have been incomplete.")
 
+    st.caption(
+        f"Provider: {result.get('provider', 'unavailable')} · "
+        f"Model: {result.get('model') or 'unavailable'} · "
+        f"Requests: {result.get('request_count', 'unavailable')} · "
+        f"Retries: {result.get('retry_count', 'unavailable')}"
+    )
+    if result.get("execution_kind") == "multi_agent":
+        st.caption(f"Specialists: {len(result.get('task_results') or [])}")
+    if result.get("token_usage") is not None:
+        st.caption(
+            f"Tokens: {result['token_usage']:,} · "
+            f"{result.get('token_usage_source', 'source unavailable')}"
+        )
     st.markdown(result.get("final_answer") or "No final response was produced.")
-    st.caption("Claims in this run were not independently reviewed.")
-
-    with st.expander(f"Workflow · {len(result.get('workflow_stages', []))} stages"):
-        for stage in result.get("workflow_stages", []):
-            st.write(f"**{stage.get('state', 'Stage')}** · {stage.get('status', '')}")
-            if stage.get("details"):
-                st.caption(str(stage["details"]))
-
-    specialist_results = result.get("task_results", [])
-    with st.expander(f"Specialists · {len(specialist_results)} results"):
-        if not specialist_results:
-            st.caption("No specialist results were returned.")
-        for specialist in specialist_results:
-            label = f"{specialist.get('role', 'Specialist')} · {specialist.get('status', 'UNKNOWN')}"
-            with st.container(border=True):
-                st.markdown(f"**{label}**")
-                if specialist.get("output"):
-                    st.markdown(specialist["output"])
-                for finding in specialist.get("findings", []):
-                    st.markdown(f"- {finding}")
-                if specialist.get("error"):
-                    st.caption(specialist["error"])
-
-    claims = result.get("claims", [])
-    with st.expander(f"Claims · unreviewed · {len(claims)}"):
-        for claim in claims:
-            st.write(claim.get("text") or claim.get("claim") or str(claim))
+    st.caption("The response was not independently verified.")
 
     provider_calls = result.get("provider_call_records", [])
     with st.expander(f"Provider requests · {len(provider_calls)}"):
         for call in provider_calls:
-            st.write(f"{call.get('provider', 'Provider')} · {call.get('status', 'UNKNOWN')}")
+            st.write(
+                f"{call.get('provider', 'Provider')} · {call.get('status', 'UNKNOWN')} · "
+                f"attempt {call.get('attempt_number', '?')} · {call.get('stage', 'stage unavailable')}"
+            )
 
     diagnostics = result.get("retrieval_diagnostics", [])
     if diagnostics:
@@ -293,19 +311,30 @@ def main() -> None:
         else:
             st.error(missing_message, icon=":material/key_off:")
         if provider == "groq_gemini":
-            st.caption("Groq plans; Gemini runs specialists and synthesis.")
-
-        st.divider()
-        mode_label = st.radio("Run mode", list(MODE_PRESETS), horizontal=True)
-        mode = MODE_PRESETS[mode_label]
-        concurrency_limit = max(1, int(settings.MAX_CONCURRENT_AGENTS))
-        concurrency = st.number_input(
-            "Parallel specialists",
-            min_value=1,
-            max_value=concurrency_limit,
-            value=min(3, concurrency_limit),
-            step=1,
-        )
+            st.caption("Groq plans the task; Gemini handles execution and synthesis. This uses multiple requests.")
+            modes = list(MODE_LABELS)
+            configured_mode = settings.MEDHA_EXECUTION_MODE
+            execution_mode = st.selectbox(
+                "Execution mode",
+                options=modes,
+                index=modes.index(configured_mode),
+                format_func=lambda value: MODE_LABELS[value],
+            )
+            profile_limit = get_execution_mode_profile(execution_mode).max_specialists
+            specialist_limit = min(
+                max(1, int(settings.MAX_CONCURRENT_AGENTS)),
+                profile_limit if profile_limit is not None else settings.MAX_CONCURRENT_AGENTS,
+            )
+            max_specialists = st.number_input(
+                "Number of specialists",
+                min_value=1,
+                max_value=specialist_limit,
+                value=min(3, specialist_limit),
+                step=1,
+            )
+        else:
+            max_specialists = None
+            execution_mode = None
         st.divider()
         run_history = st.session_state.get("medha_runs", [])
         if run_history:
@@ -324,10 +353,10 @@ def main() -> None:
 
     st.markdown(
         "<section class='project-hero'>"
-        "<div class='project-hero-meta'><div class='project-kicker'><span class='project-mark'>M/</span> MULTI-AGENT WORKSPACE</div>"
+        "<div class='project-hero-meta'><div class='project-kicker'><span class='project-mark'>M/</span> DIRECT LLM WORKSPACE</div>"
         "<div class='project-session'>EPHEMERAL EXECUTION</div></div>"
         "<div class='project-head-row'><div><h1>MEDHA workspace</h1>"
-        "<p class='project-subtitle'>Bring a task and its sources. MEDHA plans, delegates, and synthesizes the work.</p></div>"
+        f"<p class='project-subtitle'>{'Groq plans the work; Gemini executes it through the orchestrated path.' if provider == 'groq_gemini' else 'Bring a task and its sources. MEDHA returns one direct response from the selected provider.'}</p></div>"
         "</div></section>",
         unsafe_allow_html=True,
     )
@@ -366,15 +395,19 @@ def main() -> None:
             st.error(f"{PROVIDER_LABELS[provider]} is not configured.")
         if task.strip() and ready:
             with st.status("MEDHA is working on your task...", expanded=True) as status:
-                status.write(f"Planning with {configured_model(provider)}")
-                status.write("Executing specialist work and preparing the response")
+                status.write(
+                    f"{MODE_LABELS[execution_mode]} · planning with Groq; executing with Gemini · {configured_model(provider)}"
+                    if provider == "groq_gemini"
+                    else f"Sending one request to {configured_model(provider)}"
+                )
+                status.write("Retrieving supplied source context when available")
                 try:
                     current_result = run_project_task(
                         task=task,
                         provider=provider,
-                        mode=mode,
-                        concurrency=int(concurrency),
                         uploads=uploads or [],
+                        max_specialists=int(max_specialists) if max_specialists is not None else None,
+                        execution_mode=execution_mode,
                         source_urls=[
                             url.strip()
                             for url in source_url_text.splitlines()
