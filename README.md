@@ -1,373 +1,294 @@
-# MEDHA — Direct LLM Execution
+# MEDHA
 
-[![Python 3.13](https://img.shields.io/badge/python-3.13-blue.svg)](https://www.python.org/)
-[![Groq API](https://img.shields.io/badge/Primary%20LLM-Groq-green.svg)](https://groq.com/)
-[![Google Gemini API](https://img.shields.io/badge/Alternative%20LLM-Google%20Gemini-orange.svg)](https://ai.google.dev/)
-[![Tests](https://img.shields.io/badge/tests-offline%20suite-brightgreen.svg)]()
-[![Model Context Protocol](https://img.shields.io/badge/MCP-2.3.0-purple.svg)](https://modelcontextprotocol.io/)
+**Multi-Agent Evidence-Driven Architecture** is a topic-independent multi-agent AI orchestration framework. It decomposes complex tasks, coordinates specialist agents, evaluates claims against available evidence, and returns transparent outputs that preserve uncertainty.
 
-**SEED Hackathon 2026** | **Problem Statement 02 — Chain of Command**  
-*A bounded, single-pass assistant with Groq and Gemini provider support*
+[![Groq](https://img.shields.io/badge/LLM-Groq-ef4e2b)](https://groq.com/)
+[![Google Gemini](https://img.shields.io/badge/LLM-Google%20Gemini-4285F4)](https://ai.google.dev/)
+[![MCP](https://img.shields.io/badge/Integration-MCP%20stdio-6f42c1)](https://modelcontextprotocol.io/)
 
----
+## Why MEDHA exists
 
-## 1. Executive Summary
+A single model call can be difficult to inspect when a task has multiple constraints, specialist questions, dependencies, and factual assertions. MEDHA makes those parts explicit: a planner proposes subtasks, role-specific agents work on them, and a claim-and-evidence workflow records what was reviewed and what remains uncertain.
 
-MEDHA accepts a task and optionally retrieves from explicitly supplied sources. Selecting Groq or Gemini individually uses the single-pass path: one direct generation, without planning, agents, review, repair, or deliberation. The optional **Groq planning + Gemini execution** selection is a separate multi-call route that uses Groq for planning and Gemini for orchestrated execution. Combined runs support Lite, Balanced, and Advanced modes, plus a specialist target bounded by both the selected mode and backend `MAX_CONCURRENT_AGENTS`. Transient provider failures may cause bounded retries; request limits and retry counts are reported.
+This architecture is an engineering aid, not a guarantee of factual correctness. MEDHA can still produce errors, and its reviewer is another model-driven stage rather than an independent external oracle.
 
-- **Provider abstraction**: Supports Groq and Google Gemini through the same client interface, individually or through the explicit combined route. Provider-reported token usage is preserved when available; local input estimates are labeled as estimates.
-- **Bounded execution**: Applies an estimated input-token admission limit, an output-token limit, a total request-attempt budget, request timeout, and overall execution timeout.
-- **Optional source context**: Retrieves excerpts only from local documents or approved HTTPS URLs explicitly supplied with the task. Retrieval supplies context; it does not independently verify the answer.
-- **Ephemeral-by-default storage**: Uses isolated execution workspaces and cleans them after completion. Persistent records require explicit configuration.
-- **Operational interfaces**: Offers a CLI, FastAPI/React workspace, and MCP tools over the same execution path.
-- **Separate benchmark compatibility**: Frozen-plan benchmark treatments remain available for explicit experiments; they are not the default task workflow.
+## Core capabilities
 
-MEDHA does not guarantee factual correctness. A successful status means generation completed, not that the answer was independently verified.
+- Dynamic task decomposition into domain-specific specialist roles.
+- Dependency-aware scheduling, bounded parallel execution, and upstream-result propagation.
+- Per-execution `MessageBus` and `SharedContext` for agent communication and shared findings.
+- Groq, Gemini, and Combined provider routes.
+- Optional local hybrid retrieval for supplied documents and explicitly approved HTTPS sources.
+- Claim extraction, evidence provenance, independent reviewer-stage decisions, and bounded targeted repair.
+- Optional bounded deliberation in the Full execution mode.
+- Request-level provider readiness and local request/token budget enforcement.
+- CLI, Streamlit interface, FastAPI service with a React/TypeScript frontend, and MCP server.
+- Separate single-agent baseline, four-arm benchmark, and opt-in paired baseline/MEDHA evaluation.
 
----
-
-## 2. System Architecture
+## Architecture overview
 
 ```mermaid
-flowchart TD
-    User([Task and optional supplied sources]) --> Workspace[Execution workspace]
-    Workspace --> Retrieval[Optional bounded source retrieval]
-    Retrieval --> Budget[Estimate input size and enforce limits]
-   Budget --> Route{Provider selection}
-   Route -->|Groq or Gemini| Direct[One direct provider generation]
-   Route -->|Groq + Gemini| Planner[Groq planning]
-   Planner --> Execution[Gemini orchestrated execution]
-   Direct --> Result[Execution result]
-   Execution --> Result
-   Direct -->|Bounded transient retry if needed| Direct
-   Execution -->|Bounded transient retry if needed| Execution
-    Result --> Cleanup[Workspace cleanup]
+flowchart LR
+    User[CLI / Streamlit / Web API / MCP] --> Orchestrator
+    Orchestrator --> Planner
+    Planner --> Plan[Task plan and dependencies]
+    Plan --> Factory[Dynamic AgentFactory]
+    Factory --> Engine[Dependency-aware ExecutionEngine]
+    Engine --> Specialists[Specialist agents]
+    Specialists <--> Bus[MessageBus]
+    Specialists <--> Context[SharedContext]
+    Specialists --> Evidence[Evidence and provenance in EvidenceLedger]
+    Evidence --> Deliberation[Optional Full-mode deliberation]
+    Evidence --> Claims
+    Deliberation --> Claims[Claim extraction and registration]
+    Claims --> Review[Independent reviewer stage]
+    Review --> Repair[Bounded targeted repair]
+    Repair --> Synthesis[Evidence-aware synthesis]
+    Synthesis --> Result[Answer, claims, evidence, status]
+
+    Planner -. provider boundary .-> Guard[Zero-cost readiness and shared budget]
+    Specialists -. provider boundary .-> Guard
+    Review -. provider boundary .-> Guard
+    Synthesis -. provider boundary .-> Guard
+    Guard --> Providers[Groq / Gemini]
 ```
 
----
+## Execution lifecycle
 
-## 3. Project Structure
+1. **Accept input.** A task may include local documents or HTTPS URLs from configured approved domains.
+2. **Plan.** The planner returns a structured task plan with specialist roles, objectives, dependencies, and completion criteria.
+3. **Create and schedule agents.** `AgentFactory` chooses a role-specific agent class or a general dynamic specialist. `ExecutionEngine` schedules ready subtasks, observes dependency rules, and applies concurrency and timeout limits.
+4. **Coordinate work.** Agents publish findings through the execution's `SharedContext` and communicate through its `MessageBus`. These messages support coordination; they are not evidence by themselves.
+5. **Track evidence and claims.** Specialist evidence is registered with provenance in an execution-scoped ledger. In Full mode, bounded deliberation can respond to specialist results and registered evidence. MEDHA then extracts and registers specialist and deliberation claims; proposals still require review.
+6. **Review and repair.** A reviewer stage applies configured checks to pending claims. Eligible revision requests may receive bounded, targeted repair followed by review.
+7. **Synthesize and report.** The synthesizer uses task results and verification state. The result retains execution status, unresolved questions, claims, evidence, and partial results when execution stops before completion.
 
-```
+`SUCCESS` describes completion of the configured workflow; it does not certify that every statement is true. `PARTIAL_FAILURE` and other non-success states must not be presented as fully verified results.
+
+## Multi-provider architecture and routing
+
+Groq is the primary configured provider. Google Gemini is an optional alternative. The implemented stage routes are:
+
+| Route | Planner | Specialists | Synthesizer |
+|---|---|---|---|
+| Groq | Groq | Groq | Groq |
+| Gemini | Gemini | Gemini | Gemini |
+| Combined | Groq | Gemini | Groq |
+
+The CLI's `LLM_PROVIDER` setting selects Groq or Gemini. Combined routing is selectable through the API and Streamlit UI. Combined execution requires both providers to pass readiness checks; MEDHA does not switch providers automatically when one is unavailable.
+
+### Zero-cost readiness and budget controls
+
+Before a provider request, MEDHA checks the central zero-cost policy, provider configuration, operator free-tier confirmation, exact model allowlist, and applicable execution budgets. The request boundary is `BaseLLMClient.execute_provider_request`.
+
+The important distinction is that **free-tier confirmation is an operator attestation**. MEDHA does not independently query provider account billing status. A key, model name, or successful readiness check is not proof that the provider account will bill at zero cost. Readiness only indicates that the local policy permits the configured request.
+
+The safe values in `.env.example` keep the zero-cost policy enabled, free-tier confirmations false, and provider model allowlists empty. Requests remain blocked until an operator verifies the applicable provider terms and explicitly configures the confirmation and exact model allowlist. Combined mode requires both provider configurations to be ready.
+
+MEDHA also maintains local execution limits. The regular defaults in `.env.example` include 25 provider attempts, 12,000 estimated input tokens, 2,048 output tokens per request, and 64,000 aggregate reserved tokens. The opt-in paired evaluation uses one shared budget of at most 16 provider requests and 12,000 total reserved tokens across baseline and MEDHA.
+
+Token reservations are conservative estimates made before dispatch and are reconciled against provider-reported usage afterward. Actual usage can exceed an estimate once a request has been sent; MEDHA can then prevent subsequent requests, but cannot undo the dispatched request or guarantee the provider's final billing. Provider-side rate limits and quotas are separate from MEDHA's local execution budget, and quota visibility depends on provider responses.
+
+## Evidence and verification model
+
+Claims are tracked with their originating agent and source provenance. Evidence records distinguish user assertions, model reasoning, supplied artifacts, and retrieved material; model discussion or agreement is not sufficient evidence. When structured claims are unavailable, MEDHA can make a provider request to extract claims from an agent result.
+
+The reviewer stage combines model review with deterministic checks, including provenance and unsupported numeric-claim checks. Strict verification requires registered evidence for acceptance; General mode can accept well-established general knowledge with a label. Depending on the selected mode and evidence available, a claim can remain pending, unreviewed, revision-requested, unverifiable, accepted, or rejected.
+
+Repair is bounded and limited to eligible claims; it does not turn a correction into verified evidence. Deliberation is also bounded, available only in Full mode, and any proposed claims return to the review workflow. A reviewer model can miss errors or share the underlying model's limitations. Verification should therefore be treated as a traceable workflow, not a guarantee.
+
+## Project structure
+
+```text
 MEDHA/
-│
-├── main.py                     # Interactive CLI and application entry point
-├── requirements.txt            # Providers, schemas, MCP, document parsing, and local embeddings
-├── .env                        # Local configuration and credentials (never committed)
-├── .env.example                # Example multi-provider environment configuration
-├── .gitignore                  # Git ignore rules
-│
-├── config/
-│   ├── settings.py             # Multi-provider environment configuration & validation
-│   └── logging_config.py       # Credential-redacting structured logging
-│
-├── core/
-│   ├── llm_client.py           # Provider factory & global singleton manager
-│   ├── providers/
-│   │   ├── base.py             # BaseLLMClient abstract base class
-│   │   ├── groq_client.py      # Groq implementation (AsyncGroq, JSON mode, retry)
-│   │   └── gemini_client.py    # Google Gemini implementation (google.genai, retries)
-│   ├── orchestrator.py         # Master workflow controller & execution manager
-│   ├── planner.py              # Dynamic task planner & role decomposer
-│   ├── agent_factory.py        # Dynamic agent creation & role routing
-│   ├── execution_engine.py     # Dependency-aware concurrent executor
-│   ├── task_manager.py         # Subtask state machine & dependency DAG
-│   └── workflow.py             # Lifecycle stage tracker & audit trail
-│
-├── api/
-│   ├── app.py                  # FastAPI app, lifecycle, CORS, and built frontend fallback
-│   ├── routes.py               # Execution, history, SSE, verification, settings, and benchmark routes
-│   ├── execution_manager.py    # Bounded async web execution registry
-│   ├── persisted_records.py    # Safe readers for JSON execution and benchmark reports
-│   ├── schemas.py              # Validated API request and response models
-│   └── security.py             # Credential redaction for API payloads
-│
-├── frontend/
-│   ├── src/                    # React/TypeScript workspace pages and components
-│   ├── package.json            # Vite, Tailwind, React Flow, Recharts, and test scripts
-│   └── vite.config.ts          # Local API proxy and frontend test setup
-│
-├── agents/
-│   ├── base_agent.py           # Abstract agent base class
-│   ├── specialist_agent.py     # Dynamic domain specialist implementation
-│   ├── research_agent.py       # Literature and state-of-the-art specialist
-│   ├── analyst_agent.py        # Quantitative & bottleneck analysis specialist
-│   ├── technical_agent.py      # Engineering specification specialist
-│   ├── critic_agent.py         # Vulnerability & edge-case specialist
-│   ├── reviewer_agent.py       # Independent adversarial claim auditor
-│   └── synthesizer_agent.py    # Evidence-grounded final synthesizer
-│
-├── communication/
-│   ├── message.py              # Structured inter-agent message schema
-│   ├── message_bus.py          # Asynchronous queue-based message broker
-│   └── shared_context.py       # Thread-safe shared knowledge repository
-│
-├── retrieval/
-│   ├── document_parser.py      # PDF, DOCX, HTML, and text extraction
-│   ├── chunker.py              # Bounded chunks with source location metadata
-│   ├── embedding_engine.py     # Local FastEmbed adapter
-│   ├── store.py                # Per-execution SQLite FTS5/vector index
-│   ├── reranker.py             # Reciprocal-rank fusion
-│   └── retriever.py            # Local and allowlisted HTTPS source ingestion
-│
-├── storage/
-│   └── workspace.py            # Isolated execution workspaces, TTL cleanup, watchdog
-│
-├── verification/
-│   ├── claim_extractor.py      # Discrete claim and assumption extractor
-│   ├── evidence_ledger.py      # Centralized claim and evidence ledger
-│   ├── claim_validator.py      # Heuristic validator for ungrounded claims
-│   ├── adversarial_reviewer.py # Multi-criteria claim audit coordinator
-│   └── repair_engine.py        # Iterative targeted claim repair engine
-│
-├── models/
-│   ├── schemas.py              # Enums (TaskStatus, MessageType, ClaimStatus)
-│   ├── execution_events.py     # Typed execution lifecycle event schema
-│   ├── task_models.py          # SubTask, TaskPlan, TaskResult schemas
-│   ├── agent_models.py         # AgentConfig and AgentResponse schemas
-│   └── verification_models.py  # Claim, Evidence, ReviewFeedback, Report
-│
-├── benchmark/
-│   ├── baseline.py             # Single-agent direct baseline runner
-│   ├── medha_runner.py         # MEDHA workflow benchmark runner
-│   ├── evaluator.py            # Comparative evaluation engine
-│   ├── metrics.py              # Statistical scoring and request-count metrics
-│   ├── benchmark_dataset.json  # Curated multi-domain evaluation cases
-│   ├── benchmark_report.json   # Exported quantitative JSON report
-│   └── benchmark_results.csv   # Exported task-by-task CSV report
-│
-├── mcp_server/
-│   ├── server.py               # Official Model Context Protocol (MCP) server
-│   └── tools.py                # MCP tool implementations & execution cache
-│
-├── utils/
-│   ├── helpers.py              # ID generators, JSON sanitizers, timestamps
-│   ├── logger.py               # Structured ExecutionRecord and file logger
-│   ├── retry.py                # Exponential backoff, jitter, Retry-After & quota classification
-│   └── token_tracker.py        # Thread-safe provider request/status tracker
-│
-├── tests/
-│   ├── test_settings.py        # Multi-provider configuration & validation tests
-│   ├── test_llm_client.py      # Groq, Gemini, retries, quota exhaustion, request limits
-│   ├── test_agent_factory.py   # Dynamic agent creation and planning tests
-│   ├── test_message_bus.py     # Message bus routing and concurrency tests
-│   ├── test_verification.py    # Claim extraction, ledger, and auditing tests
-│   ├── test_repair.py          # Targeted repair and re-review tests
-│   ├── test_orchestrator.py    # Truthful execution status (SUCCESS, PARTIAL, FAILED) tests
-│   ├── test_mcp.py             # MCP server tool execution tests
-│   └── test_benchmark.py       # Benchmark evaluation and metric tests
-│
-├── documents/                  # Optional local MCP document root (user data, ignored)
-├── data/                       # Optional Persistent Mode execution stores (ignored)
-└── logs/                       # Persistent Mode execution traces; Ephemeral Mode skips reports
+├── agents/          # Planner-facing specialist, reviewer, and synthesis agent roles
+├── api/             # FastAPI routes, request schemas, and execution manager
+├── benchmark/       # Baseline, four-arm benchmark, paired evaluation, datasets
+├── communication/   # MessageBus, shared deliberation coordination
+├── config/          # Settings and logging configuration
+├── core/            # Orchestrator, planner, scheduler, agent factory, providers
+├── frontend/        # React and TypeScript web workspace
+├── mcp_server/      # MCP tools and background execution registry
+├── models/          # Task, policy, evidence, verification, and result schemas
+├── retrieval/       # Document parsing, chunking, embeddings, and local search
+├── storage/         # Execution workspace and persistence lifecycle
+├── tests/           # Python unit and integration tests
+├── ui_app.py        # Streamlit interface
+├── main.py          # CLI entry point
+├── requirements.txt
+└── .env.example     # Safe configuration template
 ```
 
----
+## Installation and setup
 
-## 4. Setup and Installation
+Use a Python environment supported by the installed dependencies. The repository does not declare a formal Python support range.
 
-### Prerequisites
-- Python 3.13+
-- Active **Groq API Key** (Primary) and/or **Google Gemini API Key** (Alternative)
+### Windows PowerShell
 
-### Installation
-
-1. **Activate the virtual environment**:
-   ```powershell
-   .\.venv\Scripts\Activate.ps1
-   ```
-   *(If script execution is restricted on Windows, run `Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser`)*
-
-2. **Install dependencies**:
-   ```powershell
-   pip install -r requirements.txt
-   ```
-    Retrieval uses PyMuPDF and python-docx for parsing, plus FastEmbed for local CPU embeddings. The first retrieval may download the configured embedding model to the machine's shared model cache. This is not a paid embedding API.
-
-3. **Configure credentials in `.env`**:
-   Copy `.env.example` to `.env` and configure your chosen provider:
-
-   **Primary Provider — Groq (Default):**
-   ```env
-   LLM_PROVIDER=groq
-   GROQ_API_KEY=gsk_your_groq_api_key_here
-   GROQ_MODEL=openai/gpt-oss-20b
-   TEMPERATURE=0.2
-   ```
-
-   **Alternative Provider — Google Gemini:**
-   ```env
-   LLM_PROVIDER=gemini
-   GEMINI_API_KEY=your_gemini_api_key_here
-   GEMINI_MODEL=gemini-3.8-flash
-   TEMPERATURE=0.2
-   ```
-
-Set `MEDHA_ALLOWED_SOURCE_DOMAINS` to a comma-separated allowlist before using `--source-url`. Online fetching is disabled for hosts not on that list.
-
----
-
-## 5. Usage
-
-### 1. Interactive Command Line Interface
-Launch the interactive MEDHA assistant:
 ```powershell
-python main.py
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+Copy-Item .env.example .env
 ```
 
-### 2. Direct Task Execution
-Run a single task directly via CLI:
-```powershell
-python main.py --task "Explain how database indexes help queries."
-```
-By default this uses Ephemeral Mode. `--full` prints the complete audit; an execution JSON file is written only in Persistent Mode.
+### macOS or Linux
 
-### MEDHA Intelligence Workspace
-Start the local FastAPI backend in one terminal:
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+cp .env.example .env
+```
+
+The first use of local FastEmbed retrieval downloads the configured embedding model. This is separate from LLM provider requests.
+
+## Environment configuration
+
+Use `.env.example` as the source of truth for variable names and defaults. Set credentials in your local, untracked `.env`; do not commit keys or paste them into source code, task prompts, or issue reports.
+
+| Purpose | Variables to review |
+|---|---|
+| Default provider and model | `LLM_PROVIDER`, `GROQ_MODEL`, `GEMINI_MODEL` |
+| Credentials | `GROQ_API_KEY`, `GEMINI_API_KEY` |
+| Zero-cost policy | `MEDHA_ZERO_COST_POLICY_ENABLED`, `MEDHA_GROQ_FREE_TIER_CONFIRMED`, `MEDHA_GEMINI_FREE_TIER_CONFIRMED`, `MEDHA_GROQ_FREE_MODELS`, `MEDHA_GEMINI_FREE_MODELS` |
+| Execution mode and resources | `MEDHA_EXECUTION_MODE`, `MAX_SPECIALISTS_PER_EXECUTION`, `MAX_CONCURRENT_AGENTS`, `MAX_LLM_CALLS_PER_TASK`, `MAX_INPUT_TOKENS_PER_TASK`, `MAX_OUTPUT_TOKENS_PER_CALL`, `MAX_TOTAL_TOKENS_PER_TASK` |
+| Verification and retries | `VERIFICATION_MODE`, `MAX_RETRIES`, `MAX_REPAIR_ITERATIONS`, `MAX_CLAIMS_PER_TASK` |
+| Retrieval | `MEDHA_RETRIEVAL_ENABLED`, `MEDHA_HYBRID_SEARCH`, `MEDHA_EMBEDDING_PROVIDER`, `MEDHA_EMBEDDING_MODEL`, `MEDHA_ALLOWED_SOURCE_DOMAINS`, `MEDHA_DOCUMENTS_DIR` |
+| Storage | `MEDHA_STORAGE_MODE`, `MEDHA_AUTO_CLEANUP`, `MEDHA_PERSISTENT_ROOT`, `MEDHA_EPHEMERAL_ROOT` |
+
+Example model names in the template are `openai/gpt-oss-20b` for Groq and `gemini-3.8-flash` for Gemini. Check current provider terms and account settings independently before confirming eligibility or allowlisting a model. Do not treat these examples as a statement that a model is currently free.
+
+## Usage
+
+### CLI
+
 ```powershell
+# Run a multi-agent task using the configured execution mode.
+python main.py --task "Compare the options against the constraints in this task."
+
+# Select a mode and provide a local document.
+python main.py --task "Summarize the supplied design and list unresolved questions." `
+  --mode lite --document "documents/design.pdf"
+
+# Run the separate single-agent baseline.
+python main.py --baseline "Explain the trade-offs in the supplied task."
+
+# Inspect paired-evaluation readiness without dispatching requests or creating artifacts.
+python main.py --paired-evaluation --dry-run `
+  --paired-task "Compare two approaches using only the facts provided."
+```
+
+The `--source-url` option accepts HTTPS sources only when their domains are explicitly approved in `MEDHA_ALLOWED_SOURCE_DOMAINS`. For retained task artifacts, pass `--persistent`; otherwise the configured ephemeral storage lifecycle applies.
+
+### Streamlit and web workspace
+
+```powershell
+# Streamlit interface
+streamlit run ui_app.py
+
+# FastAPI service (default local address: http://127.0.0.1:8000)
 python -m api
-```
 
-Start the React development server in another terminal:
-```powershell
-cd frontend
-npm install
+# In a second terminal, start the React/Vite frontend.
+Set-Location frontend
+npm ci
 npm run dev
 ```
-Open `http://127.0.0.1:5173`. FastAPI is available at `http://127.0.0.1:8000`; its interactive API schema is at `http://127.0.0.1:8000/docs`. Both services bind to loopback by default. In production, `npm run build` writes `frontend/dist`; FastAPI serves the built application and client-side routes when that directory exists.
 
-The workspace submits to the same `MedhaOrchestrator` single-pass path as the CLI. Provider state reflects backend configuration metadata only and is never probed with a live request. API keys are not returned. Local documents must already exist beneath `MEDHA_DOCUMENTS_DIR`; source URLs must be credential-free HTTPS URLs on `MEDHA_ALLOWED_SOURCE_DOMAINS`. Web executions use the configured storage mode. In ephemeral mode, bounded web history is held in memory and is lost when the API process restarts. Token usage is shown only when provider-reported or estimated data is available, with its source labeled.
+The API and Streamlit provider selectors expose Groq, Gemini, and Combined routes and show provider readiness. A readiness result is not provider billing confirmation.
 
-Run the frontend checks with `cd frontend; npm test; npm run build`. Python API and event tests use mocked orchestrators and do not call a live provider.
+### MCP integration
 
-Single-provider CLI, API, and MCP runs use the single-pass path. The combined Groq/Gemini web and Streamlit route supports Lite, Balanced, and Advanced orchestration modes. The legacy CLI `--mode` flag remains only for command-line compatibility and does not change single-pass execution. `MAX_LLM_CALLS_PER_TASK` limits total provider attempts, including retries. `MAX_INPUT_TOKENS_PER_TASK` is enforced using a local estimate; provider-reported usage, when available, is recorded separately. `MAX_OUTPUT_TOKENS_PER_CALL` sets the completion limit. `PROVIDER_REQUEST_TIMEOUT_SECONDS` optionally bounds each provider request, while `EXECUTION_TIMEOUT_SECONDS` bounds the complete task.
+Start the MCP server over stdio with:
 
-Supply local sources explicitly with repeated `--document` arguments:
-```powershell
-python main.py --task "Summarize the supplied policy." --document .\documents\policy.pdf --document .\documents\appendix.docx
-```
-
-Approved HTTPS sources can be supplied with `--source-url`:
-```powershell
-python main.py --task "Explain the current setting." --source-url https://docs.example.org/guide.html
-```
-The host must be listed in `MEDHA_ALLOWED_SOURCE_DOMAINS`; only HTTPS is accepted, each redirect is rechecked, and non-public IP destinations are rejected. No source is fetched if neither documents nor URLs are provided.
-
-### Execution Storage
-
-- **Ephemeral Mode (default):** per-execution workspace, in-memory SQLite retrieval index, no execution JSON or MCP job files, content-redacted application logs, and cleanup on success, failure, timeout, or cancellation.
-- **Persistent Mode:** opt in with `MEDHA_STORAGE_MODE=persistent` or `--persistent`. Execution records and retrieval indexes may be retained until `MEDHA_PERSISTENT_RETENTION_DAYS` expires.
-
-For MCP, choose `MEDHA_STORAGE_MODE` before starting the server. An ephemeral background result is held in memory while it awaits delivery, then cleared after `get_execution_result`; unclaimed results expire after `MEDHA_MCP_RESULT_TTL` seconds.
-
-Ephemeral Mode is an application-level non-retention policy, not physical erasure. MEDHA cannot delete data already sent to Groq/Gemini, terminal captures, OS swap/crash dumps, backups, or the user's original files. FastEmbed model weights may persist in a shared model cache; they are generic model files, not task content. MEDHA does not encrypt Persistent Mode files at rest.
-
-### Hybrid Knowledge Retrieval
-
-Retrieval is activated only when a task supplies `--document` paths or approved `--source-url` values. MEDHA does not crawl the repository or search the public web automatically.
-
-- Supported local types: PDF, DOCX, TXT, Markdown, reStructuredText, CSV, JSON, and HTML.
-- PDF parsing retains page numbers; DOCX parsing retains section headings where available.
-- Chunks retain source ID, name, reference, chunk ID, page/heading, source type, and retrieval timestamp.
-- SQLite FTS5 provides BM25 keyword ranking. FastEmbed generates local vectors. Reciprocal-rank fusion combines the two rankings; no paid embedding API is used.
-- Retrieved excerpts are added to the generation context with their source references. MEDHA does not run a reviewer or independently validate citations in single-pass mode.
-- Ephemeral Mode keeps chunks and vectors in an execution-local in-memory SQLite database. Persistent Mode stores an execution-local SQLite index under `data/executions/` and expires it according to the retention setting.
-- The local embedding model may be downloaded on first use and cached outside the execution workspace. It is generic model data, not a document or task artifact.
-
-If no relevant excerpts are found or retrieval fails, MEDHA records retrieval diagnostics and does not claim that unavailable sources were used. The generated answer is not independently verified.
-
-### 3. Single-Agent Baseline
-Run a task using the un-orchestrated single-agent baseline for direct comparison:
-```powershell
-python main.py --baseline "Design a high-throughput financial ledger processing 100k TPS."
-```
-
-### 4. Four-Arm Benchmark Suite
-Run the four-arm frozen-plan experiment comparing the single-agent baseline, independent specialists, dependency-aware execution, and full MEDHA:
-```powershell
-python main.py --benchmark --persistent --benchmark-cases 2 --benchmark-repetitions 1 --experiment-id pilot-01
-```
-Each explicit experiment ID produces `benchmark/experiments/<experiment-id>.json` and `.csv`. Existing files are never overwritten. `--benchmark-output` selects a directory within `benchmark/`, for example `--benchmark-output experiments/run-01`.
-Benchmark startup requires `VERIFICATION_MODE=strict` and the explicit `--persistent` flag. Do not run until the dataset, source packets, scoring process, budget, and pre-pilot authorization checklist are approved.
-
-#### Benchmark Status and Protocol
-
-The evaluator prepares one frozen plan per task block and reuses it for arms B, C, and D; arm A calls the baseline directly. Each run gets a fresh plan copy and independent provider-call accounting. The deterministic four-sequence schedule rotates through A-B-D-C, B-C-A-D, C-D-B-A, and D-A-C-B. Planned and actual orders are both exported, along with whether a complete, uninterrupted four-sequence cycle occurred.
-
-Results are exploratory and do not claim statistical significance. Configuration mismatches or unknown required settings remain visible in trial records and exclude incompatible trials from comparative aggregates. Automated completeness, pitfall, uncertainty, and evidence-quality metrics are proxies, not factual correctness. No human factual score is fabricated; factual correctness remains null without an actual blinded human or independent expert score.
-
-Provider-reported immutable model revisions and provider SDK default timeout durations may be unavailable. These are recorded as unavailable compatibility limitations, not assumed equal and not alone grounds to reject an otherwise matching requested configuration. `MODEL_VERSION` is an operator-supplied label, not provider-attested revision metadata. Set `PROVIDER_REQUEST_TIMEOUT_SECONDS` to apply and record an explicit request timeout; blank uses the provider SDK default.
-
-Effective settings are compared by recorded stage: planning, specialist execution, claim extraction, verification/reviewer, repair, synthesis, and deliberation. Reviewer temperature (`0.1`) is compared with reviewer calls, not the global specialist/synthesis temperature (`0.2`). D-only deliberation calls and their remaining-time timeout are recorded as treatment-specific; they are not compared as if B/C should execute deliberation. Differences within a stage shared by B/C/D remain incompatible. Missing stage metadata or dropped provider-call records makes effective configuration indeterminate and excludes comparative aggregates; a known retained mismatch remains incompatible.
-
-Only a nonempty successful output is eligible for answer-quality aggregates. Failed, partial, empty, and interrupted attempts remain in the JSON/CSV outputs with diagnostics and any available answer. Verification metrics for arm A are null/N/A because verification is not executed. Missing values retain eligible counts, attempt counts, and missingness reasons in JSON.
-
-Operational aggregates include all attempts; comparative aggregates apply compatibility and metric eligibility separately. Legacy `aggregate_results` retains operational top-level fields for compatibility and labels them; use nested `operational` and `comparative` objects for unambiguous interpretation. Trial-level timeouts are `TIMED_OUT`; provider-call timeouts are reported separately.
-
-Provider-call records retain request status, retry/fallback attribution, per-call settings, and stage. They do not collect or report token usage.
-
-MEDHA does not calculate or report dollar costs. Use the provider's billing console for actual charges.
-
-Tests use mocked providers and deterministic fixtures. Do not treat successful mocked tests as evidence of live provider behavior. The benchmark command is an explicit live experiment and should only be run intentionally with valid provider configuration.
-
-No live provider call is required to run the automated test suite. Live requests should be made separately and intentionally, with a known provider budget; mocked tests do not establish live API reliability or factual accuracy.
-
-Known limitations to retain when interpreting results:
-- Claim-kind classification is heuristic and can miss unusual or misleading phrasing, including performance targets framed as implied measurements. It should be evaluated against a deliberately constructed difficult-claims set.
-- MEDHA does not report provider billing and cannot observe usage from other applications sharing the provider account.
-
-### 5. Model Context Protocol (MCP) Server
-Start MEDHA as a standard MCP server over stdio:
 ```powershell
 python main.py --mcp
 ```
-Exposed Tools:
-- `run_medha_task(task: str, documents: list[str] = [], source_urls: list[str] = [])`
-- `start_medha_task(task: str, documents: list[str] = [], source_urls: list[str] = [])`
-- `get_execution_status(execution_id: str)`
-- `get_execution_result(job_id: str)`
-- `run_baseline(task: str, model: str = "")`
 
-In Ephemeral Mode, MCP local document paths must resolve under `MEDHA_DOCUMENTS_DIR`. A background result stays in memory awaiting delivery; fetching it clears task-specific result data. Select Persistent Mode before server startup if durable MCP recovery is required.
+The server exposes:
 
----
+- `run_medha_task` — run an orchestrated MEDHA task.
+- `start_medha_task` — submit a background task and return a job ID.
+- `get_execution_status` and `get_execution_result` — inspect a background execution.
+- `get_verification_report` — retrieve the verification state.
+- `run_baseline` — run the separate single-agent path.
 
-## 6. Truthful Execution Statuses
+Configure your MCP host to launch this command from the repository with the intended Python environment and local `.env` available.
 
-Single-pass status describes generation, not factual accuracy:
-- **`SUCCESS`**: The provider returned an answer and no retrieval interruption was recorded. The answer has not been independently verified.
-- **`PARTIAL_FAILURE`**: An answer was returned, but optional source retrieval was incomplete.
-- **`FAILED`**: No usable answer was returned, for example because of a budget, timeout, authentication, quota, or provider error. The result includes a safe error category and provider/request metadata where available.
+## Benchmarking and evaluation
 
----
+MEDHA has two distinct comparison workflows:
 
-## 7. Rate Limiting, Retries, and Quota Troubleshooting
+1. **Four-arm benchmark** (`--benchmark`) — evaluates a direct baseline and three MEDHA treatments: independent parallel specialists, dependency-aware specialists, and Full MEDHA. It uses frozen plans and records configuration and metric eligibility metadata. Benchmark export requires `VERIFICATION_MODE=strict` and explicit `--persistent` authorization.
+2. **Paired evaluation** (`--paired-evaluation`) — compares the existing single-agent baseline with MEDHA Lite on the same selected task and Groq model. One evaluation-scoped budget is shared across both systems; its maximum is 16 requests and 12,000 reserved tokens. MEDHA is limited to two specialists, concurrency one, and zero repair attempts. Use `--dry-run` for no-dispatch preflight; an actual run requires `--persistent` and may make provider requests.
 
-MEDHA's resilient retry engine ([`utils/retry.py`](file:///C:/MEDHA/utils/retry.py)) differentiates between transient rate limits and daily quota limits:
+Paired results are written to a new timestamped directory under `benchmark/runs/`. Exploratory paired results are not statistically significant by themselves. No model-as-judge or keyword match establishes factual correctness; manual or independent expert assessment is needed. The first saved live paired evaluation ended in `PARTIAL_FAILURE` and is not a completed baseline-versus-MEDHA quality comparison.
 
-| Error Type | Status Code | Classification | Behavior |
-| :--- | :--- | :--- | :--- |
-| **Transient Rate Limit (RPM / TPM)** | `429` | Retryable (`LLMRateLimitError`) | Backs off exponentially with jitter and honors `Retry-After` headers for short delays. |
-| **Daily / Monthly Quota Limit (RPD)** | `429` | Non-retryable (`LLMQuotaExhaustedError`) | Fails immediately with clear diagnostic guidance. Does **not** retry or hang for 18 hours. |
-| **Authentication / Permission** | `401` / `403` | Non-retryable (`LLMAuthError`) | Fails immediately. Check your `GROQ_API_KEY` or `GEMINI_API_KEY` in `.env`. |
-| **Invalid / Unavailable Model** | `404` | Non-retryable (`LLMModelNotFoundError`) | Fails immediately. Verify `GROQ_MODEL` or `GEMINI_MODEL` spelling. |
-| **Temporary Server Failure** | `500` / `502` / `503` / `504` | Retryable (`LLMServerError`) | Automatically retries up to `MAX_RETRIES=3` with exponential backoff. |
-| **Network Timeout** | `408` / `Timeout` | Retryable (`LLMTimeoutError`) | Retries with backoff up to `EXECUTION_TIMEOUT_SECONDS=180.0`. |
+The four-arm benchmark's automated criteria and pitfall matching are evaluation proxies, not proof of factual correctness. No claim is made that MEDHA outperforms a single-agent system.
 
----
+Both commands below can make provider requests; run them only after checking readiness and the provider account's current terms:
 
-## 8. Automated Testing
-
-All unit tests use mock responses to ensure zero external API charges during testing.
-
-Run the test suite:
 ```powershell
-.\.venv\Scripts\pytest -v
+# Four-arm benchmark; requires VERIFICATION_MODE=strict.
+python main.py --benchmark --benchmark-cases 1 --persistent
+
+# Explicit paired evaluation.
+python main.py --paired-evaluation --paired-task `
+  "Compare two approaches using only the facts provided." --persistent
 ```
-Tests use mocked provider responses. Use the actual pytest summary from the current checkout; a passing mock suite does not establish live API reliability or factual accuracy.
 
----
+## Testing and validation
 
-## 9. License
+Run the offline Python suite:
 
-Developed for the **SEED Hackathon 2026** — Problem Statement 02 (Chain of Command).
+```powershell
+python -m pytest -q
+```
+
+Run frontend tests and the production TypeScript/Vite build:
+
+```powershell
+Set-Location frontend
+npm ci
+npm test
+npm run build
+```
+
+Tests use mocks and deterministic fixtures for provider-facing behavior. A passing offline suite validates tested software paths; it does not establish live provider availability, free-tier eligibility, or answer quality.
+
+## Design decisions and engineering principles
+
+- **Explicit orchestration:** plans, dependencies, agent roles, and execution status are represented as data.
+- **Evidence with provenance:** claims, evidence, and reviewer decisions remain linked rather than being reduced to a single confidence score.
+- **Uncertainty over invention:** unknowns and incomplete review should remain visible in the final result.
+- **Bounded work:** modes, request/token limits, retries, timeouts, repair, deliberation, and concurrency are constrained.
+- **Fail closed on readiness:** unknown or unconfirmed provider pricing is not treated as free; provider switching is not a recovery strategy.
+- **Separate evaluation paths:** the single-agent baseline stays direct; the paired workflow is opt-in and does not redirect the four-arm benchmark.
+- **Privacy-aware storage:** ephemeral storage is the default, with persistent execution records requiring explicit configuration or authorization.
+
+## Known limitations
+
+- MEDHA cannot independently verify provider billing status or guarantee that a provider will not charge an account.
+- Provider quota state and billing details may be incomplete or unavailable. Local execution budgets do not represent provider-side quotas.
+- Token counts are estimated before dispatch. A provider-reported overrun can only stop later requests, not reverse the request already made.
+- Model-generated plans, specialist outputs, claim extraction, review, repair, and synthesis can all be wrong. A reviewer stage is not a human or external truth oracle.
+- Supplied documents and retrieved content can be incomplete, stale, or irrelevant. Retrieval and provenance checks do not prove source correctness.
+- A partial execution can leave claims unreviewed and may not yield a fair quality comparison.
+- The first live paired run ended in `PARTIAL_FAILURE`; no completed comparative quality result or performance superiority claim is available.
+- The repository does not declare a formal Python version range or include a license file.
+
+## Roadmap
+
+Potential future work, not current guarantees:
+
+- Broaden evidence integrations while preserving source provenance and operator-controlled access.
+- Evaluate with larger, pre-registered paired samples and blinded human or expert scoring.
+- Improve observability of partial results, quota state, and estimate-versus-reported token usage.
+- Declare formal Python support and project licensing.
+
+## License
+
+No license file is present in the repository. Reuse and redistribution terms have not been specified.

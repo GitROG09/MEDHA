@@ -8,6 +8,9 @@ from api.security import sanitize_payload
 
 def _summary(record: Dict[str, Any]) -> Dict[str, Any]:
     metadata = record.get("metadata") or {}
+    task_results = metadata.get("task_results")
+    if not isinstance(task_results, list):
+        task_results = None
     execution_mode = metadata.get("execution_mode")
     execution_kind = (
         "baseline"
@@ -37,24 +40,23 @@ def _summary(record: Dict[str, Any]) -> Dict[str, Any]:
         "token_usage_source": metadata.get("token_usage_source", "unavailable"),
         "source": "persisted",
         "execution_kind": execution_kind,
-        "unavailable_fields": [
-            "claims",
-            "evidence",
-            "review_decisions",
-            "repair_history",
-            "task_results",
-        ] + (["token_usage"] if metadata.get("token_usage") is None else []),
+        "unavailable_fields": (
+            ["claims", "evidence", "review_decisions", "repair_history"]
+            + (["task_results"] if task_results is None else [])
+            + (["token_usage"] if metadata.get("token_usage") is None else [])
+        ),
         "final_answer": metadata.get("final_answer"),
+        "synthesis_audit": metadata.get("synthesis_audit"),
         "task_plan": metadata.get("task_plan"),
         "generated_agents": record.get("agent_records") or [],
         "message_history": record.get("message_records") or [],
         "workflow_stages": [],
-        "verification_report": None,
+        "verification_report": metadata.get("verification_report"),
         "claims": None,
         "evidence": None,
         "review_decisions": None,
         "repair_history": None,
-        "task_results": None,
+        "task_results": task_results,
         "events": [],
     }
 

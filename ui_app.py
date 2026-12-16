@@ -5,10 +5,12 @@ from typing import Any
 
 import streamlit as st
 
+from api.security import sanitize_payload
 from config import settings
 from core.llm_client import StageLLMClients, create_stage_clients
 from core.orchestrator import MedhaOrchestrator
 from models.execution_policy import get_execution_mode_profile
+from utils.cost_policy import provider_readiness
 from utils.token_tracker import TokenTracker
 
 
@@ -18,6 +20,11 @@ PROVIDER_LABELS = {
     "groq_gemini": "Groq planning + Gemini execution",
 }
 MODE_LABELS = {"lite": "Lite", "balanced": "Balanced", "full": "Advanced"}
+MODE_DESCRIPTIONS = {
+    "lite": "Up to 2 specialists with lightweight independent verification; repair is disabled.",
+    "balanced": "Up to 3 specialists with claim-level review and bounded targeted repair.",
+    "full": "Up to the configured specialist cap with adversarial review, bounded deliberation, and repair.",
+}
 
 
 def configured_model(provider: str) -> str:
@@ -31,19 +38,20 @@ def configured_model(provider: str) -> str:
 
 def provider_ready(provider: str) -> tuple[bool, str]:
     if provider == "groq_gemini":
-        ready = bool(
-            settings.GROQ_API_KEY
-            and settings.GROQ_MODEL
-            and settings.GEMINI_API_KEY
-            and settings.GEMINI_MODEL
+        readiness = (
+            provider_readiness("groq"),
+            provider_readiness("gemini"),
         )
-        return ready, "Groq and Gemini API keys/models are both required"
+        failed = next((item for item in readiness if not item.ready), None)
+        if failed:
+            return False, f"{failed.provider}: {failed.message}"
+        return True, "Both providers are explicitly permitted by the zero-cost policy."
     if provider == "groq":
-        ready = bool(settings.GROQ_API_KEY and settings.GROQ_MODEL)
-        return ready, "GROQ_API_KEY or GROQ_MODEL is missing"
+        readiness = provider_readiness(provider)
+        return readiness.ready, readiness.message
     if provider == "gemini":
-        ready = bool(settings.GEMINI_API_KEY and settings.GEMINI_MODEL)
-        return ready, "GEMINI_API_KEY or GEMINI_MODEL is missing"
+        readiness = provider_readiness(provider)
+        return readiness.ready, readiness.message
     raise ValueError(f"Unsupported UI provider: {provider}")
 
 
@@ -61,30 +69,22 @@ def run_project_task(
     execution_mode: str | None = None,
 ) -> dict[str, Any]:
     stage_clients = create_pipeline_clients(provider)
-    orchestrator_kwargs = {
-        "llm_client": stage_clients.specialist_client,
-        "storage_mode": "ephemeral",
-    }
-    if provider == "groq_gemini":
-        orchestrator_kwargs.update({
-            "planner_client": stage_clients.planner_client,
-            "specialist_client": stage_clients.specialist_client,
-            "synthesizer_client": stage_clients.synthesizer_client,
-        })
-        execution_mode = execution_mode or settings.MEDHA_EXECUTION_MODE
-        profile_limit = get_execution_mode_profile(execution_mode).max_specialists
-        specialist_limit = min(
-            max(1, int(settings.MAX_CONCURRENT_AGENTS)),
-            profile_limit if profile_limit is not None else settings.MAX_CONCURRENT_AGENTS,
-        )
-        if max_specialists is None:
-            max_specialists = min(3, specialist_limit)
-        if not 1 <= max_specialists <= specialist_limit:
-            raise ValueError("The requested specialist count exceeds the backend limit.")
-        orchestrator_kwargs["max_concurrency"] = max_specialists
-        orchestrator_kwargs["execution_mode"] = execution_mode
+    execution_mode = execution_mode or settings.MEDHA_EXECUTION_MODE
+    profile_limit = get_execution_mode_profile(execution_mode).max_specialists
+    specialist_limit = profile_limit or settings.MAX_SPECIALISTS_PER_EXECUTION
+    if max_specialists is None:
+        max_specialists = min(settings.MAX_SPECIALISTS_PER_EXECUTION, specialist_limit)
+    if not 1 <= max_specialists <= specialist_limit:
+        raise ValueError("The requested specialist count exceeds the selected mode or backend limit.")
     orchestrator = MedhaOrchestrator(
-        **orchestrator_kwargs,
+        llm_client=stage_clients.specialist_client,
+        planner_client=stage_clients.planner_client,
+        specialist_client=stage_clients.specialist_client,
+        synthesizer_client=stage_clients.synthesizer_client,
+        max_concurrency=settings.MAX_CONCURRENT_AGENTS,
+        max_specialists=max_specialists,
+        execution_mode=execution_mode,
+        storage_mode="ephemeral",
     )
 
     with tempfile.TemporaryDirectory(prefix="medha-ui-") as temporary_root:
@@ -95,31 +95,44 @@ def run_project_task(
             document_path.write_bytes(upload.getvalue())
             document_paths.append(str(document_path))
 
-        run = (
-            orchestrator._run_legacy_orchestrated_task
-            if provider == "groq_gemini"
-            else orchestrator.run_task
-        )
-        result = asyncio.run(
-            run(
-                user_input=task,
-                documents=document_paths,
-                source_urls=source_urls,
-                storage_mode="ephemeral",
-                allowed_document_root=temporary_root,
+        try:
+            result = asyncio.run(
+                orchestrator.run_task(
+                    user_input=task,
+                    documents=document_paths,
+                    source_urls=source_urls,
+                    storage_mode="ephemeral",
+                    allowed_document_root=temporary_root,
+                )
             )
-        )
-    result_data = result.model_dump(mode="json")
+            result_data = result.model_dump(mode="json")
+        except asyncio.CancelledError as cancellation:
+            partial_result = getattr(cancellation, "partial_result", None)
+            if hasattr(partial_result, "model_dump"):
+                partial_result = partial_result.model_dump(mode="json")
+            result_data = (
+                dict(partial_result)
+                if isinstance(partial_result, dict)
+                else {
+                    "execution_id": "cancelled",
+                    "status": "CANCELLED",
+                    "final_answer": "Execution was cancelled before a partial result was available.",
+                    "task_results": [],
+                    "error": "Execution was cancelled.",
+                }
+            )
+            result_data["status"] = "CANCELLED"
+            result_data.setdefault("error", "Execution was cancelled.")
+        result_data = sanitize_payload(result_data)
     result_data["provider"] = provider
     result_data["model"] = configured_model(provider)
-    result_data["execution_kind"] = "multi_agent" if provider == "groq_gemini" else "single_pass"
-    if provider == "groq_gemini":
-        result_data["execution_mode"] = execution_mode
-        provider_calls = result_data.get("provider_call_records") or []
-        result_data["request_count"] = len(provider_calls)
-        result_data["retry_count"] = sum(
-            1 for call in provider_calls if (call.get("retry_number") or 0) > 0
-        )
+    result_data["execution_kind"] = "multi_agent"
+    result_data["execution_mode"] = execution_mode
+    provider_calls = result_data.get("provider_call_records") or []
+    result_data["request_count"] = len(provider_calls)
+    result_data["retry_count"] = sum(
+        1 for call in provider_calls if (call.get("retry_number") or 0) > 0
+    )
     return result_data
 
 
@@ -133,6 +146,10 @@ def render_run(result: dict[str, Any]) -> None:
         st.success(f"{status} · {description}")
     elif status == "FAILED":
         st.error(f"{status} · {result.get('error') or 'The execution did not complete.'}")
+    elif status in {"CANCELLED", "PARTIAL_FAILURE", "INTERRUPTED"}:
+        st.warning(
+            f"{status} · Completed specialist results are preserved; unfinished work was not verified."
+        )
     else:
         st.warning(f"{status} · Source retrieval or generation may have been incomplete.")
 
@@ -150,7 +167,31 @@ def render_run(result: dict[str, Any]) -> None:
             f"{result.get('token_usage_source', 'source unavailable')}"
         )
     st.markdown(result.get("final_answer") or "No final response was produced.")
-    st.caption("The response was not independently verified.")
+    verification_report = result.get("verification_report")
+    if isinstance(verification_report, dict):
+        st.caption(
+            "Verification report · "
+            f"accepted: {verification_report.get('accepted_count', 0)} · "
+            f"rejected: {verification_report.get('rejected_count', 0)} · "
+            f"unreviewed: {verification_report.get('unreviewed_count', 0)}"
+        )
+    else:
+        st.caption("Verification status is unavailable; unreviewed claims must not be treated as accepted.")
+
+    task_results = result.get("task_results")
+    if isinstance(task_results, list) and task_results:
+        with st.expander(f"Specialist results · {len(task_results)}"):
+            for task_result in task_results:
+                if not isinstance(task_result, dict):
+                    continue
+                st.write(
+                    f"{task_result.get('subtask_id') or task_result.get('task_id') or 'Specialist'} · "
+                    f"{task_result.get('status', 'UNKNOWN')}"
+                )
+                if task_result.get("output"):
+                    st.markdown(str(task_result["output"]))
+                elif task_result.get("error"):
+                    st.caption(str(task_result["error"]))
 
     provider_calls = result.get("provider_call_records", [])
     with st.expander(f"Provider requests · {len(provider_calls)}"):
@@ -310,30 +351,25 @@ def main() -> None:
         else:
             st.error(missing_message, icon=":material/key_off:")
         if provider == "groq_gemini":
-            st.caption("Groq plans the task; Gemini handles execution and synthesis. This uses multiple requests.")
-            modes = list(MODE_LABELS)
-            configured_mode = settings.MEDHA_EXECUTION_MODE
-            execution_mode = st.selectbox(
-                "Execution mode",
-                options=modes,
-                index=modes.index(configured_mode),
-                format_func=lambda value: MODE_LABELS[value],
-            )
-            profile_limit = get_execution_mode_profile(execution_mode).max_specialists
-            specialist_limit = min(
-                max(1, int(settings.MAX_CONCURRENT_AGENTS)),
-                profile_limit if profile_limit is not None else settings.MAX_CONCURRENT_AGENTS,
-            )
-            max_specialists = st.number_input(
-                "Number of specialists",
-                min_value=1,
-                max_value=specialist_limit,
-                value=min(3, specialist_limit),
-                step=1,
-            )
-        else:
-            max_specialists = None
-            execution_mode = None
+            st.caption("Groq plans and synthesizes; Gemini handles specialist execution.")
+        modes = list(MODE_LABELS)
+        configured_mode = settings.MEDHA_EXECUTION_MODE
+        execution_mode = st.selectbox(
+            "Execution mode",
+            options=modes,
+            index=modes.index(configured_mode),
+            format_func=lambda value: MODE_LABELS[value],
+        )
+        st.caption(MODE_DESCRIPTIONS[execution_mode])
+        profile_limit = get_execution_mode_profile(execution_mode).max_specialists
+        specialist_limit = profile_limit or settings.MAX_SPECIALISTS_PER_EXECUTION
+        max_specialists = st.number_input(
+            "Number of specialists",
+            min_value=1,
+            max_value=specialist_limit,
+            value=min(3, specialist_limit),
+            step=1,
+        )
         st.divider()
         run_history = st.session_state.get("medha_runs", [])
         if run_history:
@@ -352,10 +388,10 @@ def main() -> None:
 
     st.markdown(
         "<section class='project-hero'>"
-        "<div class='project-hero-meta'><div class='project-kicker'><span class='project-mark'>M/</span> DIRECT LLM WORKSPACE</div>"
+        "<div class='project-hero-meta'><div class='project-kicker'><span class='project-mark'>M/</span> MULTI-AGENT WORKSPACE</div>"
         "<div class='project-session'>EPHEMERAL EXECUTION</div></div>"
         "<div class='project-head-row'><div><h1>MEDHA workspace</h1>"
-        f"<p class='project-subtitle'>{'Groq plans the work; Gemini executes it through the orchestrated path.' if provider == 'groq_gemini' else 'Bring a task and its sources. MEDHA returns one direct response from the selected provider.'}</p></div>"
+        f"<p class='project-subtitle'>{'Groq plans and synthesizes; Gemini executes specialist work.' if provider == 'groq_gemini' else f'{PROVIDER_LABELS[provider]} handles planning, specialist execution, and synthesis.'}</p></div>"
         "</div></section>",
         unsafe_allow_html=True,
     )
@@ -391,13 +427,13 @@ def main() -> None:
         if not task.strip():
             st.error("Add a task brief to start an execution.")
         if not ready:
-            st.error(f"{PROVIDER_LABELS[provider]} is not configured.")
+            st.error(f"{PROVIDER_LABELS[provider]} is not ready: {missing_message}")
         if task.strip() and ready:
             with st.status("MEDHA is working on your task...", expanded=True) as status:
                 status.write(
-                    f"{MODE_LABELS[execution_mode]} · planning with Groq; executing with Gemini · {configured_model(provider)}"
+                    f"{MODE_LABELS[execution_mode]} · {configured_model(provider)}"
                     if provider == "groq_gemini"
-                    else f"Sending one request to {configured_model(provider)}"
+                    else f"{MODE_LABELS[execution_mode]} orchestration · {configured_model(provider)}"
                 )
                 status.write("Retrieving supplied source context when available")
                 try:

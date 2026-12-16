@@ -1,0 +1,1001 @@
+{
+  "experiment_id": "paired_20261216T053737_211277Z_bb309515",
+  "created_at": "2026-12-16T05:37:37.211277+00:00",
+  "status": "PARTIAL",
+  "exploratory": true,
+  "statistically_significant": false,
+  "factual_correctness": "NOT_EVALUATED",
+  "evaluation_method": "No model-as-judge or keyword scoring; independent manual review is required.",
+  "provider": "groq",
+  "model": "openai/gpt-oss-20b",
+  "readiness": {
+    "provider": "groq",
+    "ready": true,
+    "readiness_status": "ready",
+    "readiness_message": "Provider configuration is explicitly permitted; account billing status is not independently verified."
+  },
+  "budget_limits": {
+    "max_requests": 16,
+    "max_input_tokens": 12000,
+    "max_output_tokens_per_call": 4096,
+    "max_total_tokens": 12000
+  },
+  "tasks": [
+    {
+      "task_id": "explicit_task",
+      "domain": "user supplied",
+      "prompt": "A technology company must select one cloud provider for a new production workload. Provider A offers the lowest infrastructure cost but has a history of service interruptions. Provider B costs 12% more than A, meets the required uptime target, and supports migration within the available 30-day window. Provider C offers the highest uptime but costs 35% more than A and requires 60 days for migration. The company has a strict 30-day migration deadline, a fixed budget that permits at most 15% above Provider A's cost, and a mandatory uptime requirement. Compare all three providers, identify the feasible option, explain the trade-offs, and state any assumptions or missing information.",
+      "baseline": {
+        "status": "SUCCESS",
+        "answer": "## 1. Quick‑look comparison table\n\n| Provider | Infrastructure cost (relative to A) | Uptime | Migration time | Budget impact | Feasibility |\n|----------|-------------------------------------|--------|----------------|---------------|-------------|\n| **A** | 0 % (baseline) | *Below required* | 30 days | 0 % | **Not feasible** (fails uptime requirement) |\n| **B** | +12 % | Meets target | 30 days | +12 % | **Feasible** (within budget & deadline) |\n| **C** | +35 % | Highest | 60 days | +35 % | **Not feasible** (exceeds budget & deadline) |\n\n> **Result:** Provider B is the only option that satisfies *all* constraints.\n\n---\n\n## 2. Detailed analysis\n\n| Criterion | Provider A | Provider B | Provider C |\n|-----------|------------|------------|------------|\n| **Cost** | Baseline (e.g., $100 k/month) | +12 % → $112 k/month | +35 % → $135 k/month |\n| **Uptime** | History of interruptions → < 99.9 % (assumed) | Meets required uptime (≥ 99.9 %) | Highest uptime (≥ 99.99 %) |\n| **Migration window** | 30 days (fits) | 30 days (fits) | 60 days (exceeds) |\n| **Budget** | 0 % over baseline (within budget) | +12 % (≤ 15 % allowed) | +35 % (exceeds 15 % limit) |\n| **Risk** | High (service interruptions) | Medium (cost higher but stable) | Low (best uptime) but high cost & time risk |\n| **Compliance / SLA** | Likely non‑compliant with uptime SLA | Compliant | Compliant |\n\n### 2.1 Cost vs. Budget\n- **Provider A**: 0 % over baseline → fully within budget.\n- **Provider B**: 12 % over baseline → still under the 15 % ceiling.\n- **Provider C**: 35 % over baseline → exceeds the 15 % ceiling by 20 %.\n\n### 2.2 Migration Deadline\n- **Provider A** & **B**: 30‑day window matches the company’s deadline.\n- **Provider C**: 60‑day migration would push the launch beyond the 30‑day deadline, violating the schedule.\n\n### 2.3 Uptime Requirement\n- **Provider A**: Historical interruptions mean it cannot guarantee the mandatory uptime target.\n- **Provider B**: Explicitly meets the required uptime target.\n- **Provider C**: Highest uptime, but not needed given the mandatory target is already satisfied by B.\n\n### 2.4 Risk & Reliability\n- **Provider A**: Highest operational risk due to past outages; could lead to downtime costs, SLA penalties, and reputational damage.\n- **Provider B**: Acceptable risk; cost premium is justified by reliable uptime.\n- **Provider C**: Lowest risk but cost and time penalties outweigh the marginal uptime benefit.\n\n---\n\n## 3. Trade‑offs\n\n| Trade‑off | What you gain | What you sacrifice |\n|-----------|---------------|--------------------|\n| **Cost vs. Reliability** | Provider A saves money | Accepts higher downtime risk |\n| **Cost vs. Migration speed** | Provider C offers best uptime | Requires 60 days, exceeding deadline |\n| **Cost vs. Compliance** | Provider B stays within budget | Slightly higher cost but meets SLA |\n\n**Bottom line:** The marginal benefit of Provider C’s extra uptime (e.g., 99.99 % vs. 99.9 %) does not justify the 35 % cost increase and the 30‑day deadline violation. Provider A’s cost advantage is outweighed by its failure to meet the mandatory uptime requirement.\n\n---\n\n## 4. Assumptions & Missing Information\n\n| Item | Assumption | Why it matters |\n|------|------------|----------------|\n| **Exact cost figures** | We used relative percentages; actual dollar amounts could shift the 15 % budget ceiling. | If the baseline cost is very low, a 12 % increase might still be negligible; if high, it could be critical. |\n| **Uptime target** | Assumed ≥ 99.9 % (common for production workloads). | If the target is stricter (e.g., 99.99 %), Provider B might fall short. |\n| **Migration effort** | 30‑day window is sufficient for Provider B; 60‑day for C. | Real migration complexity (data volume, custom code) could extend timelines. |\n| **Service interruption history** | Provider A has had measurable outages. | If outages were minor or infrequent, risk assessment might differ. |\n| **SLA penalties** | Not quantified. | Higher uptime could reduce potential penalty costs. |\n| **Future scaling** | Cost growth rates are similar across providers. | If Provider C scales cheaper, long‑term cost advantage might emerge. |\n| **Vendor support & ecosystem** | Not considered. | Support quality can influence operational risk. |\n\n---\n\n## 5. Recommendation\n\n**Select Provider B.**  \n- It satisfies the mandatory uptime requirement.  \n- It fits within the 15 % budget ceiling.  \n- It respects the 30‑day migration deadline.  \n- The cost premium is justified by the reliability and compliance benefits.\n\nIf the company can negotiate a lower price or secure a discount from Provider B, the cost gap narrows further, reinforcing the recommendation. If the uptime target turns out to be stricter than assumed, a re‑evaluation with Provider C (or a different provider) would be warranted.",
+        "error": null,
+        "duration_seconds": 2.004,
+        "provider_request_count": 1,
+        "input_tokens": 241,
+        "total_tokens": 1514,
+        "token_usage_source": "provider_reported",
+        "retry_count": 0,
+        "provider_call_records": [
+          {
+            "provider": "groq",
+            "model": "openai/gpt-oss-20b",
+            "stage": "baseline",
+            "status": "SUCCEEDED",
+            "attempt_number": 1,
+            "retry_number": 0,
+            "input_tokens": 241,
+            "output_tokens": 1273,
+            "total_tokens": 1514,
+            "token_usage_source": "provider_reported",
+            "sanitized_error": null
+          }
+        ],
+        "verification": "NOT_AVAILABLE",
+        "factual_correctness": "NOT_EVALUATED"
+      },
+      "medha": {
+        "status": "PARTIAL_FAILURE",
+        "answer": "# Execution Stopped Safely\n\nExecution notice: \"The MEDHA local execution budget is exhausted; execution stopped safely.\"\n\n## Verified findings\nThe following claims were supported by MEDHA's review; support is not proof of truth.\n- None.\n\n## Unverified assertions\nThese claims and model text are not established; status-labelled or rejected wording that could not be safely presented was withheld.\n- [claim_8f573ce44d01553a6406a3ef; UNREVIEWED] \"Provider A’s base infrastructure cost is $100,000 per year.\"\n- [claim_4815ff6e532128846c3930bf; UNREVIEWED] \"Provider B’s surcharge is 12 % of the base cost.\"\n- [claim_860927c3a14b84df9c3a7ef2; UNREVIEWED] \"Provider C’s surcharge is 35 % of the base cost.\"\n- [claim_84ca6d0788267f494d8897ec; UNREVIEWED] \"Provider A’s migration fee is $10,000.\"\n- [claim_d5e8510b467674a0bb34d03e; UNREVIEWED] \"Provider B’s migration fee is $12,000.\"\n- [claim_30fcea49115fa496c2b256f7; UNREVIEWED] \"Provider C’s migration fee is $15,000.\"\n- [claim_cc691a29d16cdbbbdbfa97f5; UNREVIEWED] \"The 15 % budget ceiling equals $115,000.\"\n- [claim_ed3c4c193664b7656553e4fb; UNREVIEWED] \"Provider C’s total projected cost is $285,000.\"\n- [UNVERIFIED model text; may contain unsupported assertions] \"# Execution Stopped Safely\"\n- [UNVERIFIED model text; may contain unsupported assertions] \"The MEDHA local execution budget is exhausted; execution stopped safely.\"\n- [UNVERIFIED model text; may contain unsupported assertions] \"Completed verification decisions and pending claims are preserved. Support rate measures reviewed-claim evidence support, not factual accuracy.\"\n- [UNVERIFIED model text; may contain unsupported assertions] \"### Verification summary\"\n- [UNVERIFIED model text; may contain unsupported assertions] \"- None.\"\n- [UNVERIFIED model text; may contain unsupported assertions] \"- [claim_8f573ce44d01553a6406a3ef] Provider A’s base infrastructure cost is $100,000 per year.\"\n- [UNVERIFIED model text; may contain unsupported assertions] \"- [claim_4815ff6e532128846c3930bf] Provider B’s surcharge is 12 % of the base cost.\"\n- [UNVERIFIED model text; may contain unsupported assertions] \"- [claim_860927c3a14b84df9c3a7ef2] Provider C’s surcharge is 35 % of the base cost.\"\n- [UNVERIFIED model text; may contain unsupported assertions] \"- [claim_84ca6d0788267f494d8897ec] Provider A’s migration fee is $10,000.\"\n- [UNVERIFIED model text; may contain unsupported assertions] \"- [claim_d5e8510b467674a0bb34d03e] Provider B’s migration fee is $12,000.\"\n- [UNVERIFIED model text; may contain unsupported assertions] \"- [claim_30fcea49115fa496c2b256f7] Provider C’s migration fee is $15,000.\"\n- [UNVERIFIED model text; may contain unsupported assertions] \"- [claim_cc691a29d16cdbbbdbfa97f5] The 15 % budget ceiling equals $115,000.\"\n- [UNVERIFIED model text; may contain unsupported assertions] \"- [claim_ed3c4c193664b7656553e4fb] Provider C’s total projected cost is $285,000.\"\n- [UNVERIFIED model text; may contain unsupported assertions] \"### Completed specialist contributions (unverified)\"\n- [UNVERIFIED model text; may contain unsupported assertions] \"### Cloud Cost Analyst (T1) — UNVERIFIED\"\n- [UNVERIFIED model text; may contain unsupported assertions] \"### Unresolved questions\"\n- [UNVERIFIED model text; may contain unsupported assertions] \"- What is the impact of peak usage on operational costs?\"\n- [UNVERIFIED model text; may contain unsupported assertions] \"- Are there hidden data egress charges?\"\n- [UNVERIFIED model text; may contain unsupported assertions] \"- Can volume discounts reduce surcharges?\"\n- [UNVERIFIED model text; may contain unsupported assertions] \"- What are the lock‑in penalties for early termination?\"\n- [UNVERIFIED model text; may contain unsupported assertions] \"- How does regional pricing affect the baseline?\"\n- [UNVERIFIED model text; may contain unsupported assertions] \"- Is there a cost for multi‑region redundancy?\"\n- [UNVERIFIED model text; may contain unsupported assertions] \"- What is the vendor’s support SLA cost?\"\n- [UNVERIFIED model text; may contain unsupported assertions] \"- How will future scaling affect the cost model?\"\n\n## Rejected claims\n- None.\n\n## Recommendations and assumptions\nThese are proposals, not verified facts.\n- [UNVERIFIED proposal] \"Baseline cost applies uniformly across all providers.\"\n- [UNVERIFIED proposal] \"Surcharges are applied directly to the baseline cost.\"\n- [UNVERIFIED proposal] \"Migration fees are one‑time and non‑recurring.\"\n- [UNVERIFIED proposal] \"Operational costs are constant over 12 months.\"\n- [UNVERIFIED proposal] \"No additional data transfer or storage fees are incurred.\"\n- [UNVERIFIED proposal] \"No discount or volume pricing is negotiated.\"\n- [UNVERIFIED proposal] \"The 15 % ceiling is calculated against the baseline cost.\"\n- [UNVERIFIED proposal] \"All costs are expressed in USD.\"\n- [UNVERIFIED model text; may contain unsupported assertions] \"The baseline infrastructure cost for Provider A is $100,000 per year. Provider B applies a 12 % surcharge, raising its annual cost to $112,000, while Provider C incurs a 35 % surcharge, totaling $135,000. One‑time migration fees are $10,000 for A, $12,000 for B, and $15,000 for C. Adding these to the 12‑month operational budget yields total projected costs of $210,000 for A, $236,000 for B, and $285,000 for C. The 15 % budget ceiling relative to the baseline ($100,000) is $115,000. Only Provider A remains within this limit; Provider B exceeds it by $121,000 (≈ 108 % over baseline) and Provider C by $185,000 (≈ 185 % over baseline). Consequently, the recommendation is to adopt Provider A, or to negotiate a lower surcharge with B/C, or to re‑evaluate the baseline assumptions. Key risks include potential hidden usage spikes, data transfer costs, and vendor lock‑in penalties that could further inflate the totals. These factors should be quantified before finalizing the contract.\"\n\n## Unresolved questions\n- [UNVERIFIED question] \"What is the impact of peak usage on operational costs?\"\n- [UNVERIFIED question] \"Are there hidden data egress charges?\"\n- [UNVERIFIED question] \"Can volume discounts reduce surcharges?\"\n- [UNVERIFIED question] \"What are the lock‑in penalties for early termination?\"\n- [UNVERIFIED question] \"How does regional pricing affect the baseline?\"\n- [UNVERIFIED question] \"Is there a cost for multi‑region redundancy?\"\n- [UNVERIFIED question] \"What is the vendor’s support SLA cost?\"\n- [UNVERIFIED question] \"How will future scaling affect the cost model?\"",
+        "error": "The MEDHA local execution budget is exhausted; execution stopped safely.",
+        "duration_seconds": 3.387,
+        "provider_request_count": 3,
+        "input_tokens": 3825,
+        "total_tokens": 5461,
+        "token_usage_source": "provider_reported",
+        "retry_count": 0,
+        "provider_call_records": [
+          {
+            "provider": "groq",
+            "model": "openai/gpt-oss-20b",
+            "stage": "planning",
+            "status": "SUCCEEDED",
+            "attempt_number": 1,
+            "retry_number": 0,
+            "input_tokens": 1383,
+            "output_tokens": 526,
+            "total_tokens": 1909,
+            "token_usage_source": "provider_reported",
+            "sanitized_error": null
+          },
+          {
+            "provider": "groq",
+            "model": "openai/gpt-oss-20b",
+            "stage": "specialist_execution",
+            "status": "SUCCEEDED",
+            "attempt_number": 1,
+            "retry_number": 0,
+            "input_tokens": 1035,
+            "output_tokens": 393,
+            "total_tokens": 1428,
+            "token_usage_source": "provider_reported",
+            "sanitized_error": null
+          },
+          {
+            "provider": "groq",
+            "model": "openai/gpt-oss-20b",
+            "stage": "specialist_execution",
+            "status": "SUCCEEDED",
+            "attempt_number": 1,
+            "retry_number": 0,
+            "input_tokens": 1407,
+            "output_tokens": 717,
+            "total_tokens": 2124,
+            "token_usage_source": "provider_reported",
+            "sanitized_error": null
+          }
+        ],
+        "verification": {
+          "total_claims": 8,
+          "accepted_claims": [],
+          "rejected_claims": [],
+          "needs_revision_claims": [],
+          "unverifiable_claims": [],
+          "unreviewed_claims": [
+            {
+              "claim_id": "claim_8f573ce44d01553a6406a3ef",
+              "claim_text": "Provider A’s base infrastructure cost is $100,000 per year.",
+              "originating_agent": "agent_ae80b3921e",
+              "originating_role": "Cloud Cost Analyst",
+              "task_id": "exec_fb1eb6d77d",
+              "subtask_id": "T1",
+              "claim_kind": "FACTUAL_ASSERTION",
+              "source_provenance": [
+                {
+                  "agent_id": "agent_ae80b3921e",
+                  "role": "Cloud Cost Analyst",
+                  "subtask_id": "T1"
+                }
+              ],
+              "is_deliberation_proposal": false,
+              "superseded_by_claim_id": null,
+              "withdrawn": false,
+              "evidence_references": [],
+              "unverified_evidence_references": [],
+              "supporting_reasoning": "The baseline infrastructure cost for Provider A is $100,000 per year. Provider B applies a 12 % surcharge, raising its annual cost to $112,000, while Provider C incurs a 35 % surcharge, totaling $135,000. One‑time migration fees are $10,000 for A, $12,000 for B, and $15,000 for C. Adding these to th",
+              "assumptions": [
+                "Baseline cost applies uniformly across all providers.",
+                "Surcharges are applied directly to the baseline cost.",
+                "Migration fees are one‑time and non‑recurring.",
+                "Operational costs are constant over 12 months.",
+                "No additional data transfer or storage fees are incurred.",
+                "No discount or volume pricing is negotiated.",
+                "The 15 % ceiling is calculated against the baseline cost.",
+                "All costs are expressed in USD."
+              ],
+              "uncertainty_notes": [],
+              "limitations": [],
+              "status": "UNREVIEWED",
+              "reviewer_feedback": "The MEDHA local execution budget is exhausted; execution stopped safely.",
+              "verification_history": [
+                {
+                  "from_status": "PENDING",
+                  "to_status": "UNREVIEWED",
+                  "feedback": "The MEDHA local execution budget is exhausted; execution stopped safely.",
+                  "review_id": null,
+                  "notes": null,
+                  "timestamp": "2026-12-16T05:37:42.659719+00:00"
+                }
+              ],
+              "created_at": "2026-12-16T05:37:42.658574+00:00",
+              "updated_at": "2026-12-16T05:37:42.659709+00:00"
+            },
+            {
+              "claim_id": "claim_4815ff6e532128846c3930bf",
+              "claim_text": "Provider B’s surcharge is 12 % of the base cost.",
+              "originating_agent": "agent_ae80b3921e",
+              "originating_role": "Cloud Cost Analyst",
+              "task_id": "exec_fb1eb6d77d",
+              "subtask_id": "T1",
+              "claim_kind": "FACTUAL_ASSERTION",
+              "source_provenance": [
+                {
+                  "agent_id": "agent_ae80b3921e",
+                  "role": "Cloud Cost Analyst",
+                  "subtask_id": "T1"
+                }
+              ],
+              "is_deliberation_proposal": false,
+              "superseded_by_claim_id": null,
+              "withdrawn": false,
+              "evidence_references": [],
+              "unverified_evidence_references": [],
+              "supporting_reasoning": "The baseline infrastructure cost for Provider A is $100,000 per year. Provider B applies a 12 % surcharge, raising its annual cost to $112,000, while Provider C incurs a 35 % surcharge, totaling $135,000. One‑time migration fees are $10,000 for A, $12,000 for B, and $15,000 for C. Adding these to th",
+              "assumptions": [
+                "Baseline cost applies uniformly across all providers.",
+                "Surcharges are applied directly to the baseline cost.",
+                "Migration fees are one‑time and non‑recurring.",
+                "Operational costs are constant over 12 months.",
+                "No additional data transfer or storage fees are incurred.",
+                "No discount or volume pricing is negotiated.",
+                "The 15 % ceiling is calculated against the baseline cost.",
+                "All costs are expressed in USD."
+              ],
+              "uncertainty_notes": [],
+              "limitations": [],
+              "status": "UNREVIEWED",
+              "reviewer_feedback": "The MEDHA local execution budget is exhausted; execution stopped safely.",
+              "verification_history": [
+                {
+                  "from_status": "PENDING",
+                  "to_status": "UNREVIEWED",
+                  "feedback": "The MEDHA local execution budget is exhausted; execution stopped safely.",
+                  "review_id": null,
+                  "notes": null,
+                  "timestamp": "2026-12-16T05:37:42.660029+00:00"
+                }
+              ],
+              "created_at": "2026-12-16T05:37:42.658606+00:00",
+              "updated_at": "2026-12-16T05:37:42.660018+00:00"
+            },
+            {
+              "claim_id": "claim_860927c3a14b84df9c3a7ef2",
+              "claim_text": "Provider C’s surcharge is 35 % of the base cost.",
+              "originating_agent": "agent_ae80b3921e",
+              "originating_role": "Cloud Cost Analyst",
+              "task_id": "exec_fb1eb6d77d",
+              "subtask_id": "T1",
+              "claim_kind": "FACTUAL_ASSERTION",
+              "source_provenance": [
+                {
+                  "agent_id": "agent_ae80b3921e",
+                  "role": "Cloud Cost Analyst",
+                  "subtask_id": "T1"
+                }
+              ],
+              "is_deliberation_proposal": false,
+              "superseded_by_claim_id": null,
+              "withdrawn": false,
+              "evidence_references": [],
+              "unverified_evidence_references": [],
+              "supporting_reasoning": "The baseline infrastructure cost for Provider A is $100,000 per year. Provider B applies a 12 % surcharge, raising its annual cost to $112,000, while Provider C incurs a 35 % surcharge, totaling $135,000. One‑time migration fees are $10,000 for A, $12,000 for B, and $15,000 for C. Adding these to th",
+              "assumptions": [
+                "Baseline cost applies uniformly across all providers.",
+                "Surcharges are applied directly to the baseline cost.",
+                "Migration fees are one‑time and non‑recurring.",
+                "Operational costs are constant over 12 months.",
+                "No additional data transfer or storage fees are incurred.",
+                "No discount or volume pricing is negotiated.",
+                "The 15 % ceiling is calculated against the baseline cost.",
+                "All costs are expressed in USD."
+              ],
+              "uncertainty_notes": [],
+              "limitations": [],
+              "status": "UNREVIEWED",
+              "reviewer_feedback": "The MEDHA local execution budget is exhausted; execution stopped safely.",
+              "verification_history": [
+                {
+                  "from_status": "PENDING",
+                  "to_status": "UNREVIEWED",
+                  "feedback": "The MEDHA local execution budget is exhausted; execution stopped safely.",
+                  "review_id": null,
+                  "notes": null,
+                  "timestamp": "2026-12-16T05:37:42.660189+00:00"
+                }
+              ],
+              "created_at": "2026-12-16T05:37:42.658631+00:00",
+              "updated_at": "2026-12-16T05:37:42.660183+00:00"
+            },
+            {
+              "claim_id": "claim_84ca6d0788267f494d8897ec",
+              "claim_text": "Provider A’s migration fee is $10,000.",
+              "originating_agent": "agent_ae80b3921e",
+              "originating_role": "Cloud Cost Analyst",
+              "task_id": "exec_fb1eb6d77d",
+              "subtask_id": "T1",
+              "claim_kind": "FACTUAL_ASSERTION",
+              "source_provenance": [
+                {
+                  "agent_id": "agent_ae80b3921e",
+                  "role": "Cloud Cost Analyst",
+                  "subtask_id": "T1"
+                }
+              ],
+              "is_deliberation_proposal": false,
+              "superseded_by_claim_id": null,
+              "withdrawn": false,
+              "evidence_references": [],
+              "unverified_evidence_references": [],
+              "supporting_reasoning": "The baseline infrastructure cost for Provider A is $100,000 per year. Provider B applies a 12 % surcharge, raising its annual cost to $112,000, while Provider C incurs a 35 % surcharge, totaling $135,000. One‑time migration fees are $10,000 for A, $12,000 for B, and $15,000 for C. Adding these to th",
+              "assumptions": [
+                "Baseline cost applies uniformly across all providers.",
+                "Surcharges are applied directly to the baseline cost.",
+                "Migration fees are one‑time and non‑recurring.",
+                "Operational costs are constant over 12 months.",
+                "No additional data transfer or storage fees are incurred.",
+                "No discount or volume pricing is negotiated.",
+                "The 15 % ceiling is calculated against the baseline cost.",
+                "All costs are expressed in USD."
+              ],
+              "uncertainty_notes": [],
+              "limitations": [],
+              "status": "UNREVIEWED",
+              "reviewer_feedback": "The MEDHA local execution budget is exhausted; execution stopped safely.",
+              "verification_history": [
+                {
+                  "from_status": "PENDING",
+                  "to_status": "UNREVIEWED",
+                  "feedback": "The MEDHA local execution budget is exhausted; execution stopped safely.",
+                  "review_id": null,
+                  "notes": null,
+                  "timestamp": "2026-12-16T05:37:42.660355+00:00"
+                }
+              ],
+              "created_at": "2026-12-16T05:37:42.658650+00:00",
+              "updated_at": "2026-12-16T05:37:42.660347+00:00"
+            },
+            {
+              "claim_id": "claim_d5e8510b467674a0bb34d03e",
+              "claim_text": "Provider B’s migration fee is $12,000.",
+              "originating_agent": "agent_ae80b3921e",
+              "originating_role": "Cloud Cost Analyst",
+              "task_id": "exec_fb1eb6d77d",
+              "subtask_id": "T1",
+              "claim_kind": "FACTUAL_ASSERTION",
+              "source_provenance": [
+                {
+                  "agent_id": "agent_ae80b3921e",
+                  "role": "Cloud Cost Analyst",
+                  "subtask_id": "T1"
+                }
+              ],
+              "is_deliberation_proposal": false,
+              "superseded_by_claim_id": null,
+              "withdrawn": false,
+              "evidence_references": [],
+              "unverified_evidence_references": [],
+              "supporting_reasoning": "The baseline infrastructure cost for Provider A is $100,000 per year. Provider B applies a 12 % surcharge, raising its annual cost to $112,000, while Provider C incurs a 35 % surcharge, totaling $135,000. One‑time migration fees are $10,000 for A, $12,000 for B, and $15,000 for C. Adding these to th",
+              "assumptions": [
+                "Baseline cost applies uniformly across all providers.",
+                "Surcharges are applied directly to the baseline cost.",
+                "Migration fees are one‑time and non‑recurring.",
+                "Operational costs are constant over 12 months.",
+                "No additional data transfer or storage fees are incurred.",
+                "No discount or volume pricing is negotiated.",
+                "The 15 % ceiling is calculated against the baseline cost.",
+                "All costs are expressed in USD."
+              ],
+              "uncertainty_notes": [],
+              "limitations": [],
+              "status": "UNREVIEWED",
+              "reviewer_feedback": "The MEDHA local execution budget is exhausted; execution stopped safely.",
+              "verification_history": [
+                {
+                  "from_status": "PENDING",
+                  "to_status": "UNREVIEWED",
+                  "feedback": "The MEDHA local execution budget is exhausted; execution stopped safely.",
+                  "review_id": null,
+                  "notes": null,
+                  "timestamp": "2026-12-16T05:37:42.660485+00:00"
+                }
+              ],
+              "created_at": "2026-12-16T05:37:42.658667+00:00",
+              "updated_at": "2026-12-16T05:37:42.660480+00:00"
+            },
+            {
+              "claim_id": "claim_30fcea49115fa496c2b256f7",
+              "claim_text": "Provider C’s migration fee is $15,000.",
+              "originating_agent": "agent_ae80b3921e",
+              "originating_role": "Cloud Cost Analyst",
+              "task_id": "exec_fb1eb6d77d",
+              "subtask_id": "T1",
+              "claim_kind": "FACTUAL_ASSERTION",
+              "source_provenance": [
+                {
+                  "agent_id": "agent_ae80b3921e",
+                  "role": "Cloud Cost Analyst",
+                  "subtask_id": "T1"
+                }
+              ],
+              "is_deliberation_proposal": false,
+              "superseded_by_claim_id": null,
+              "withdrawn": false,
+              "evidence_references": [],
+              "unverified_evidence_references": [],
+              "supporting_reasoning": "The baseline infrastructure cost for Provider A is $100,000 per year. Provider B applies a 12 % surcharge, raising its annual cost to $112,000, while Provider C incurs a 35 % surcharge, totaling $135,000. One‑time migration fees are $10,000 for A, $12,000 for B, and $15,000 for C. Adding these to th",
+              "assumptions": [
+                "Baseline cost applies uniformly across all providers.",
+                "Surcharges are applied directly to the baseline cost.",
+                "Migration fees are one‑time and non‑recurring.",
+                "Operational costs are constant over 12 months.",
+                "No additional data transfer or storage fees are incurred.",
+                "No discount or volume pricing is negotiated.",
+                "The 15 % ceiling is calculated against the baseline cost.",
+                "All costs are expressed in USD."
+              ],
+              "uncertainty_notes": [],
+              "limitations": [],
+              "status": "UNREVIEWED",
+              "reviewer_feedback": "The MEDHA local execution budget is exhausted; execution stopped safely.",
+              "verification_history": [
+                {
+                  "from_status": "PENDING",
+                  "to_status": "UNREVIEWED",
+                  "feedback": "The MEDHA local execution budget is exhausted; execution stopped safely.",
+                  "review_id": null,
+                  "notes": null,
+                  "timestamp": "2026-12-16T05:37:42.660574+00:00"
+                }
+              ],
+              "created_at": "2026-12-16T05:37:42.658682+00:00",
+              "updated_at": "2026-12-16T05:37:42.660570+00:00"
+            },
+            {
+              "claim_id": "claim_cc691a29d16cdbbbdbfa97f5",
+              "claim_text": "The 15 % budget ceiling equals $115,000.",
+              "originating_agent": "agent_ae80b3921e",
+              "originating_role": "Cloud Cost Analyst",
+              "task_id": "exec_fb1eb6d77d",
+              "subtask_id": "T1",
+              "claim_kind": "FACTUAL_ASSERTION",
+              "source_provenance": [
+                {
+                  "agent_id": "agent_ae80b3921e",
+                  "role": "Cloud Cost Analyst",
+                  "subtask_id": "T1"
+                }
+              ],
+              "is_deliberation_proposal": false,
+              "superseded_by_claim_id": null,
+              "withdrawn": false,
+              "evidence_references": [],
+              "unverified_evidence_references": [],
+              "supporting_reasoning": "The baseline infrastructure cost for Provider A is $100,000 per year. Provider B applies a 12 % surcharge, raising its annual cost to $112,000, while Provider C incurs a 35 % surcharge, totaling $135,000. One‑time migration fees are $10,000 for A, $12,000 for B, and $15,000 for C. Adding these to th",
+              "assumptions": [
+                "Baseline cost applies uniformly across all providers.",
+                "Surcharges are applied directly to the baseline cost.",
+                "Migration fees are one‑time and non‑recurring.",
+                "Operational costs are constant over 12 months.",
+                "No additional data transfer or storage fees are incurred.",
+                "No discount or volume pricing is negotiated.",
+                "The 15 % ceiling is calculated against the baseline cost.",
+                "All costs are expressed in USD."
+              ],
+              "uncertainty_notes": [],
+              "limitations": [],
+              "status": "UNREVIEWED",
+              "reviewer_feedback": "The MEDHA local execution budget is exhausted; execution stopped safely.",
+              "verification_history": [
+                {
+                  "from_status": "PENDING",
+                  "to_status": "UNREVIEWED",
+                  "feedback": "The MEDHA local execution budget is exhausted; execution stopped safely.",
+                  "review_id": null,
+                  "notes": null,
+                  "timestamp": "2026-12-16T05:37:42.660712+00:00"
+                }
+              ],
+              "created_at": "2026-12-16T05:37:42.658698+00:00",
+              "updated_at": "2026-12-16T05:37:42.660706+00:00"
+            },
+            {
+              "claim_id": "claim_ed3c4c193664b7656553e4fb",
+              "claim_text": "Provider C’s total projected cost is $285,000.",
+              "originating_agent": "agent_ae80b3921e",
+              "originating_role": "Cloud Cost Analyst",
+              "task_id": "exec_fb1eb6d77d",
+              "subtask_id": "T1",
+              "claim_kind": "FACTUAL_ASSERTION",
+              "source_provenance": [
+                {
+                  "agent_id": "agent_ae80b3921e",
+                  "role": "Cloud Cost Analyst",
+                  "subtask_id": "T1"
+                }
+              ],
+              "is_deliberation_proposal": false,
+              "superseded_by_claim_id": null,
+              "withdrawn": false,
+              "evidence_references": [],
+              "unverified_evidence_references": [],
+              "supporting_reasoning": "The baseline infrastructure cost for Provider A is $100,000 per year. Provider B applies a 12 % surcharge, raising its annual cost to $112,000, while Provider C incurs a 35 % surcharge, totaling $135,000. One‑time migration fees are $10,000 for A, $12,000 for B, and $15,000 for C. Adding these to th",
+              "assumptions": [
+                "Baseline cost applies uniformly across all providers.",
+                "Surcharges are applied directly to the baseline cost.",
+                "Migration fees are one‑time and non‑recurring.",
+                "Operational costs are constant over 12 months.",
+                "No additional data transfer or storage fees are incurred.",
+                "No discount or volume pricing is negotiated.",
+                "The 15 % ceiling is calculated against the baseline cost.",
+                "All costs are expressed in USD."
+              ],
+              "uncertainty_notes": [],
+              "limitations": [],
+              "status": "UNREVIEWED",
+              "reviewer_feedback": "The MEDHA local execution budget is exhausted; execution stopped safely.",
+              "verification_history": [
+                {
+                  "from_status": "PENDING",
+                  "to_status": "UNREVIEWED",
+                  "feedback": "The MEDHA local execution budget is exhausted; execution stopped safely.",
+                  "review_id": null,
+                  "notes": null,
+                  "timestamp": "2026-12-16T05:37:42.660833+00:00"
+                }
+              ],
+              "created_at": "2026-12-16T05:37:42.658716+00:00",
+              "updated_at": "2026-12-16T05:37:42.660828+00:00"
+            }
+          ],
+          "review_decisions": [],
+          "deterministic_checks": [],
+          "repair_history": [],
+          "repair_summary": null,
+          "support_rate": null,
+          "unsupported_rate": null,
+          "repair_success_rate": 0.0,
+          "summary_message": "No claims were reviewed; support rate is unavailable. 8 claim(s) remain unreviewed.",
+          "verification_strategy": "lightweight_independent",
+          "accepted_count": 0,
+          "rejected_count": 0,
+          "needs_revision_count": 0,
+          "unverifiable_count": 0,
+          "unreviewed_count": 8,
+          "reviewed_claim_count": 0
+        },
+        "factual_correctness": "NOT_EVALUATED",
+        "specialist_count": 2,
+        "completed_specialist_count": 1,
+        "task_results": [
+          {
+            "task_id": "res_9ae1eb2d0c",
+            "subtask_id": "T1",
+            "agent_id": "agent_ae80b3921e",
+            "role": "Cloud Cost Analyst",
+            "status": "COMPLETED",
+            "output": "The baseline infrastructure cost for Provider A is $100,000 per year. Provider B applies a 12 % surcharge, raising its annual cost to $112,000, while Provider C incurs a 35 % surcharge, totaling $135,000. One‑time migration fees are $10,000 for A, $12,000 for B, and $15,000 for C. Adding these to the 12‑month operational budget yields total projected costs of $210,000 for A, $236,000 for B, and $285,000 for C. The 15 % budget ceiling relative to the baseline ($100,000) is $115,000. Only Provider A remains within this limit; Provider B exceeds it by $121,000 (≈ 108 % over baseline) and Provider C by $185,000 (≈ 185 % over baseline). Consequently, the recommendation is to adopt Provider A, or to negotiate a lower surcharge with B/C, or to re‑evaluate the baseline assumptions. Key risks include potential hidden usage spikes, data transfer costs, and vendor lock‑in penalties that could further inflate the totals. These factors should be quantified before finalizing the contract.",
+            "findings": [
+              "Provider A stays within the 15 % budget ceiling.",
+              "Provider B exceeds the ceiling by 108 % of baseline.",
+              "Provider C exceeds the ceiling by 185 % of baseline.",
+              "Migration fees are highest for Provider C.",
+              "Operational cost increases are driven by surcharge percentages.",
+              "Baseline cost is $100,000 annually.",
+              "Total projected cost for Provider A is $210,000.",
+              "Total projected cost for Provider C is $285,000."
+            ],
+            "claims": [
+              "Provider A’s base infrastructure cost is $100,000 per year.",
+              "Provider B’s surcharge is 12 % of the base cost.",
+              "Provider C’s surcharge is 35 % of the base cost.",
+              "Provider A’s migration fee is $10,000.",
+              "Provider B’s migration fee is $12,000.",
+              "Provider C’s migration fee is $15,000.",
+              "The 15 % budget ceiling equals $115,000.",
+              "Provider C’s total projected cost is $285,000."
+            ],
+            "evidence_items": [],
+            "retrieval_diagnostics": [],
+            "assumptions": [
+              "Baseline cost applies uniformly across all providers.",
+              "Surcharges are applied directly to the baseline cost.",
+              "Migration fees are one‑time and non‑recurring.",
+              "Operational costs are constant over 12 months.",
+              "No additional data transfer or storage fees are incurred.",
+              "No discount or volume pricing is negotiated.",
+              "The 15 % ceiling is calculated against the baseline cost.",
+              "All costs are expressed in USD."
+            ],
+            "unresolved_questions": [
+              "What is the impact of peak usage on operational costs?",
+              "Are there hidden data egress charges?",
+              "Can volume discounts reduce surcharges?",
+              "What are the lock‑in penalties for early termination?",
+              "How does regional pricing affect the baseline?",
+              "Is there a cost for multi‑region redundancy?",
+              "What is the vendor’s support SLA cost?",
+              "How will future scaling affect the cost model?"
+            ],
+            "duration_seconds": 2.404,
+            "error": null
+          },
+          {
+            "task_id": "res_67bd9bf741",
+            "subtask_id": "T2",
+            "agent_id": "agent_a668f5a294",
+            "role": "Cloud Migration Strategist",
+            "status": "FAILED",
+            "output": "",
+            "findings": [],
+            "claims": [],
+            "evidence_items": [],
+            "retrieval_diagnostics": [],
+            "assumptions": [],
+            "unresolved_questions": [],
+            "duration_seconds": 0.001,
+            "error": "Budget/quota interruption [subtask T2]: LLMBudgetExceededError (caused by LLMBudgetExceededError). Local execution total-token budget exhausted (12479/12000)."
+          }
+        ],
+        "claims": [
+          {
+            "claim_id": "claim_8f573ce44d01553a6406a3ef",
+            "claim_text": "Provider A’s base infrastructure cost is $100,000 per year.",
+            "originating_agent": "agent_ae80b3921e",
+            "originating_role": "Cloud Cost Analyst",
+            "task_id": "exec_fb1eb6d77d",
+            "subtask_id": "T1",
+            "claim_kind": "FACTUAL_ASSERTION",
+            "source_provenance": [
+              {
+                "agent_id": "agent_ae80b3921e",
+                "role": "Cloud Cost Analyst",
+                "subtask_id": "T1"
+              }
+            ],
+            "is_deliberation_proposal": false,
+            "superseded_by_claim_id": null,
+            "withdrawn": false,
+            "evidence_references": [],
+            "unverified_evidence_references": [],
+            "supporting_reasoning": "The baseline infrastructure cost for Provider A is $100,000 per year. Provider B applies a 12 % surcharge, raising its annual cost to $112,000, while Provider C incurs a 35 % surcharge, totaling $135,000. One‑time migration fees are $10,000 for A, $12,000 for B, and $15,000 for C. Adding these to th",
+            "assumptions": [
+              "Baseline cost applies uniformly across all providers.",
+              "Surcharges are applied directly to the baseline cost.",
+              "Migration fees are one‑time and non‑recurring.",
+              "Operational costs are constant over 12 months.",
+              "No additional data transfer or storage fees are incurred.",
+              "No discount or volume pricing is negotiated.",
+              "The 15 % ceiling is calculated against the baseline cost.",
+              "All costs are expressed in USD."
+            ],
+            "uncertainty_notes": [],
+            "limitations": [],
+            "status": "UNREVIEWED",
+            "reviewer_feedback": "The MEDHA local execution budget is exhausted; execution stopped safely.",
+            "verification_history": [
+              {
+                "from_status": "PENDING",
+                "to_status": "UNREVIEWED",
+                "feedback": "The MEDHA local execution budget is exhausted; execution stopped safely.",
+                "review_id": null,
+                "notes": null,
+                "timestamp": "2026-12-16T05:37:42.659719+00:00"
+              }
+            ],
+            "created_at": "2026-12-16T05:37:42.658574+00:00",
+            "updated_at": "2026-12-16T05:37:42.659709+00:00"
+          },
+          {
+            "claim_id": "claim_4815ff6e532128846c3930bf",
+            "claim_text": "Provider B’s surcharge is 12 % of the base cost.",
+            "originating_agent": "agent_ae80b3921e",
+            "originating_role": "Cloud Cost Analyst",
+            "task_id": "exec_fb1eb6d77d",
+            "subtask_id": "T1",
+            "claim_kind": "FACTUAL_ASSERTION",
+            "source_provenance": [
+              {
+                "agent_id": "agent_ae80b3921e",
+                "role": "Cloud Cost Analyst",
+                "subtask_id": "T1"
+              }
+            ],
+            "is_deliberation_proposal": false,
+            "superseded_by_claim_id": null,
+            "withdrawn": false,
+            "evidence_references": [],
+            "unverified_evidence_references": [],
+            "supporting_reasoning": "The baseline infrastructure cost for Provider A is $100,000 per year. Provider B applies a 12 % surcharge, raising its annual cost to $112,000, while Provider C incurs a 35 % surcharge, totaling $135,000. One‑time migration fees are $10,000 for A, $12,000 for B, and $15,000 for C. Adding these to th",
+            "assumptions": [
+              "Baseline cost applies uniformly across all providers.",
+              "Surcharges are applied directly to the baseline cost.",
+              "Migration fees are one‑time and non‑recurring.",
+              "Operational costs are constant over 12 months.",
+              "No additional data transfer or storage fees are incurred.",
+              "No discount or volume pricing is negotiated.",
+              "The 15 % ceiling is calculated against the baseline cost.",
+              "All costs are expressed in USD."
+            ],
+            "uncertainty_notes": [],
+            "limitations": [],
+            "status": "UNREVIEWED",
+            "reviewer_feedback": "The MEDHA local execution budget is exhausted; execution stopped safely.",
+            "verification_history": [
+              {
+                "from_status": "PENDING",
+                "to_status": "UNREVIEWED",
+                "feedback": "The MEDHA local execution budget is exhausted; execution stopped safely.",
+                "review_id": null,
+                "notes": null,
+                "timestamp": "2026-12-16T05:37:42.660029+00:00"
+              }
+            ],
+            "created_at": "2026-12-16T05:37:42.658606+00:00",
+            "updated_at": "2026-12-16T05:37:42.660018+00:00"
+          },
+          {
+            "claim_id": "claim_860927c3a14b84df9c3a7ef2",
+            "claim_text": "Provider C’s surcharge is 35 % of the base cost.",
+            "originating_agent": "agent_ae80b3921e",
+            "originating_role": "Cloud Cost Analyst",
+            "task_id": "exec_fb1eb6d77d",
+            "subtask_id": "T1",
+            "claim_kind": "FACTUAL_ASSERTION",
+            "source_provenance": [
+              {
+                "agent_id": "agent_ae80b3921e",
+                "role": "Cloud Cost Analyst",
+                "subtask_id": "T1"
+              }
+            ],
+            "is_deliberation_proposal": false,
+            "superseded_by_claim_id": null,
+            "withdrawn": false,
+            "evidence_references": [],
+            "unverified_evidence_references": [],
+            "supporting_reasoning": "The baseline infrastructure cost for Provider A is $100,000 per year. Provider B applies a 12 % surcharge, raising its annual cost to $112,000, while Provider C incurs a 35 % surcharge, totaling $135,000. One‑time migration fees are $10,000 for A, $12,000 for B, and $15,000 for C. Adding these to th",
+            "assumptions": [
+              "Baseline cost applies uniformly across all providers.",
+              "Surcharges are applied directly to the baseline cost.",
+              "Migration fees are one‑time and non‑recurring.",
+              "Operational costs are constant over 12 months.",
+              "No additional data transfer or storage fees are incurred.",
+              "No discount or volume pricing is negotiated.",
+              "The 15 % ceiling is calculated against the baseline cost.",
+              "All costs are expressed in USD."
+            ],
+            "uncertainty_notes": [],
+            "limitations": [],
+            "status": "UNREVIEWED",
+            "reviewer_feedback": "The MEDHA local execution budget is exhausted; execution stopped safely.",
+            "verification_history": [
+              {
+                "from_status": "PENDING",
+                "to_status": "UNREVIEWED",
+                "feedback": "The MEDHA local execution budget is exhausted; execution stopped safely.",
+                "review_id": null,
+                "notes": null,
+                "timestamp": "2026-12-16T05:37:42.660189+00:00"
+              }
+            ],
+            "created_at": "2026-12-16T05:37:42.658631+00:00",
+            "updated_at": "2026-12-16T05:37:42.660183+00:00"
+          },
+          {
+            "claim_id": "claim_84ca6d0788267f494d8897ec",
+            "claim_text": "Provider A’s migration fee is $10,000.",
+            "originating_agent": "agent_ae80b3921e",
+            "originating_role": "Cloud Cost Analyst",
+            "task_id": "exec_fb1eb6d77d",
+            "subtask_id": "T1",
+            "claim_kind": "FACTUAL_ASSERTION",
+            "source_provenance": [
+              {
+                "agent_id": "agent_ae80b3921e",
+                "role": "Cloud Cost Analyst",
+                "subtask_id": "T1"
+              }
+            ],
+            "is_deliberation_proposal": false,
+            "superseded_by_claim_id": null,
+            "withdrawn": false,
+            "evidence_references": [],
+            "unverified_evidence_references": [],
+            "supporting_reasoning": "The baseline infrastructure cost for Provider A is $100,000 per year. Provider B applies a 12 % surcharge, raising its annual cost to $112,000, while Provider C incurs a 35 % surcharge, totaling $135,000. One‑time migration fees are $10,000 for A, $12,000 for B, and $15,000 for C. Adding these to th",
+            "assumptions": [
+              "Baseline cost applies uniformly across all providers.",
+              "Surcharges are applied directly to the baseline cost.",
+              "Migration fees are one‑time and non‑recurring.",
+              "Operational costs are constant over 12 months.",
+              "No additional data transfer or storage fees are incurred.",
+              "No discount or volume pricing is negotiated.",
+              "The 15 % ceiling is calculated against the baseline cost.",
+              "All costs are expressed in USD."
+            ],
+            "uncertainty_notes": [],
+            "limitations": [],
+            "status": "UNREVIEWED",
+            "reviewer_feedback": "The MEDHA local execution budget is exhausted; execution stopped safely.",
+            "verification_history": [
+              {
+                "from_status": "PENDING",
+                "to_status": "UNREVIEWED",
+                "feedback": "The MEDHA local execution budget is exhausted; execution stopped safely.",
+                "review_id": null,
+                "notes": null,
+                "timestamp": "2026-12-16T05:37:42.660355+00:00"
+              }
+            ],
+            "created_at": "2026-12-16T05:37:42.658650+00:00",
+            "updated_at": "2026-12-16T05:37:42.660347+00:00"
+          },
+          {
+            "claim_id": "claim_d5e8510b467674a0bb34d03e",
+            "claim_text": "Provider B’s migration fee is $12,000.",
+            "originating_agent": "agent_ae80b3921e",
+            "originating_role": "Cloud Cost Analyst",
+            "task_id": "exec_fb1eb6d77d",
+            "subtask_id": "T1",
+            "claim_kind": "FACTUAL_ASSERTION",
+            "source_provenance": [
+              {
+                "agent_id": "agent_ae80b3921e",
+                "role": "Cloud Cost Analyst",
+                "subtask_id": "T1"
+              }
+            ],
+            "is_deliberation_proposal": false,
+            "superseded_by_claim_id": null,
+            "withdrawn": false,
+            "evidence_references": [],
+            "unverified_evidence_references": [],
+            "supporting_reasoning": "The baseline infrastructure cost for Provider A is $100,000 per year. Provider B applies a 12 % surcharge, raising its annual cost to $112,000, while Provider C incurs a 35 % surcharge, totaling $135,000. One‑time migration fees are $10,000 for A, $12,000 for B, and $15,000 for C. Adding these to th",
+            "assumptions": [
+              "Baseline cost applies uniformly across all providers.",
+              "Surcharges are applied directly to the baseline cost.",
+              "Migration fees are one‑time and non‑recurring.",
+              "Operational costs are constant over 12 months.",
+              "No additional data transfer or storage fees are incurred.",
+              "No discount or volume pricing is negotiated.",
+              "The 15 % ceiling is calculated against the baseline cost.",
+              "All costs are expressed in USD."
+            ],
+            "uncertainty_notes": [],
+            "limitations": [],
+            "status": "UNREVIEWED",
+            "reviewer_feedback": "The MEDHA local execution budget is exhausted; execution stopped safely.",
+            "verification_history": [
+              {
+                "from_status": "PENDING",
+                "to_status": "UNREVIEWED",
+                "feedback": "The MEDHA local execution budget is exhausted; execution stopped safely.",
+                "review_id": null,
+                "notes": null,
+                "timestamp": "2026-12-16T05:37:42.660485+00:00"
+              }
+            ],
+            "created_at": "2026-12-16T05:37:42.658667+00:00",
+            "updated_at": "2026-12-16T05:37:42.660480+00:00"
+          },
+          {
+            "claim_id": "claim_30fcea49115fa496c2b256f7",
+            "claim_text": "Provider C’s migration fee is $15,000.",
+            "originating_agent": "agent_ae80b3921e",
+            "originating_role": "Cloud Cost Analyst",
+            "task_id": "exec_fb1eb6d77d",
+            "subtask_id": "T1",
+            "claim_kind": "FACTUAL_ASSERTION",
+            "source_provenance": [
+              {
+                "agent_id": "agent_ae80b3921e",
+                "role": "Cloud Cost Analyst",
+                "subtask_id": "T1"
+              }
+            ],
+            "is_deliberation_proposal": false,
+            "superseded_by_claim_id": null,
+            "withdrawn": false,
+            "evidence_references": [],
+            "unverified_evidence_references": [],
+            "supporting_reasoning": "The baseline infrastructure cost for Provider A is $100,000 per year. Provider B applies a 12 % surcharge, raising its annual cost to $112,000, while Provider C incurs a 35 % surcharge, totaling $135,000. One‑time migration fees are $10,000 for A, $12,000 for B, and $15,000 for C. Adding these to th",
+            "assumptions": [
+              "Baseline cost applies uniformly across all providers.",
+              "Surcharges are applied directly to the baseline cost.",
+              "Migration fees are one‑time and non‑recurring.",
+              "Operational costs are constant over 12 months.",
+              "No additional data transfer or storage fees are incurred.",
+              "No discount or volume pricing is negotiated.",
+              "The 15 % ceiling is calculated against the baseline cost.",
+              "All costs are expressed in USD."
+            ],
+            "uncertainty_notes": [],
+            "limitations": [],
+            "status": "UNREVIEWED",
+            "reviewer_feedback": "The MEDHA local execution budget is exhausted; execution stopped safely.",
+            "verification_history": [
+              {
+                "from_status": "PENDING",
+                "to_status": "UNREVIEWED",
+                "feedback": "The MEDHA local execution budget is exhausted; execution stopped safely.",
+                "review_id": null,
+                "notes": null,
+                "timestamp": "2026-12-16T05:37:42.660574+00:00"
+              }
+            ],
+            "created_at": "2026-12-16T05:37:42.658682+00:00",
+            "updated_at": "2026-12-16T05:37:42.660570+00:00"
+          },
+          {
+            "claim_id": "claim_cc691a29d16cdbbbdbfa97f5",
+            "claim_text": "The 15 % budget ceiling equals $115,000.",
+            "originating_agent": "agent_ae80b3921e",
+            "originating_role": "Cloud Cost Analyst",
+            "task_id": "exec_fb1eb6d77d",
+            "subtask_id": "T1",
+            "claim_kind": "FACTUAL_ASSERTION",
+            "source_provenance": [
+              {
+                "agent_id": "agent_ae80b3921e",
+                "role": "Cloud Cost Analyst",
+                "subtask_id": "T1"
+              }
+            ],
+            "is_deliberation_proposal": false,
+            "superseded_by_claim_id": null,
+            "withdrawn": false,
+            "evidence_references": [],
+            "unverified_evidence_references": [],
+            "supporting_reasoning": "The baseline infrastructure cost for Provider A is $100,000 per year. Provider B applies a 12 % surcharge, raising its annual cost to $112,000, while Provider C incurs a 35 % surcharge, totaling $135,000. One‑time migration fees are $10,000 for A, $12,000 for B, and $15,000 for C. Adding these to th",
+            "assumptions": [
+              "Baseline cost applies uniformly across all providers.",
+              "Surcharges are applied directly to the baseline cost.",
+              "Migration fees are one‑time and non‑recurring.",
+              "Operational costs are constant over 12 months.",
+              "No additional data transfer or storage fees are incurred.",
+              "No discount or volume pricing is negotiated.",
+              "The 15 % ceiling is calculated against the baseline cost.",
+              "All costs are expressed in USD."
+            ],
+            "uncertainty_notes": [],
+            "limitations": [],
+            "status": "UNREVIEWED",
+            "reviewer_feedback": "The MEDHA local execution budget is exhausted; execution stopped safely.",
+            "verification_history": [
+              {
+                "from_status": "PENDING",
+                "to_status": "UNREVIEWED",
+                "feedback": "The MEDHA local execution budget is exhausted; execution stopped safely.",
+                "review_id": null,
+                "notes": null,
+                "timestamp": "2026-12-16T05:37:42.660712+00:00"
+              }
+            ],
+            "created_at": "2026-12-16T05:37:42.658698+00:00",
+            "updated_at": "2026-12-16T05:37:42.660706+00:00"
+          },
+          {
+            "claim_id": "claim_ed3c4c193664b7656553e4fb",
+            "claim_text": "Provider C’s total projected cost is $285,000.",
+            "originating_agent": "agent_ae80b3921e",
+            "originating_role": "Cloud Cost Analyst",
+            "task_id": "exec_fb1eb6d77d",
+            "subtask_id": "T1",
+            "claim_kind": "FACTUAL_ASSERTION",
+            "source_provenance": [
+              {
+                "agent_id": "agent_ae80b3921e",
+                "role": "Cloud Cost Analyst",
+                "subtask_id": "T1"
+              }
+            ],
+            "is_deliberation_proposal": false,
+            "superseded_by_claim_id": null,
+            "withdrawn": false,
+            "evidence_references": [],
+            "unverified_evidence_references": [],
+            "supporting_reasoning": "The baseline infrastructure cost for Provider A is $100,000 per year. Provider B applies a 12 % surcharge, raising its annual cost to $112,000, while Provider C incurs a 35 % surcharge, totaling $135,000. One‑time migration fees are $10,000 for A, $12,000 for B, and $15,000 for C. Adding these to th",
+            "assumptions": [
+              "Baseline cost applies uniformly across all providers.",
+              "Surcharges are applied directly to the baseline cost.",
+              "Migration fees are one‑time and non‑recurring.",
+              "Operational costs are constant over 12 months.",
+              "No additional data transfer or storage fees are incurred.",
+              "No discount or volume pricing is negotiated.",
+              "The 15 % ceiling is calculated against the baseline cost.",
+              "All costs are expressed in USD."
+            ],
+            "uncertainty_notes": [],
+            "limitations": [],
+            "status": "UNREVIEWED",
+            "reviewer_feedback": "The MEDHA local execution budget is exhausted; execution stopped safely.",
+            "verification_history": [
+              {
+                "from_status": "PENDING",
+                "to_status": "UNREVIEWED",
+                "feedback": "The MEDHA local execution budget is exhausted; execution stopped safely.",
+                "review_id": null,
+                "notes": null,
+                "timestamp": "2026-12-16T05:37:42.660833+00:00"
+              }
+            ],
+            "created_at": "2026-12-16T05:37:42.658716+00:00",
+            "updated_at": "2026-12-16T05:37:42.660828+00:00"
+          }
+        ],
+        "evidence": [],
+        "unresolved_questions": [
+          "What is the impact of peak usage on operational costs?",
+          "Are there hidden data egress charges?",
+          "Can volume discounts reduce surcharges?",
+          "What are the lock‑in penalties for early termination?",
+          "How does regional pricing affect the baseline?",
+          "Is there a cost for multi‑region redundancy?",
+          "What is the vendor’s support SLA cost?",
+          "How will future scaling affect the cost model?"
+        ]
+      }
+    }
+  ],
+  "budget_usage": {
+    "requests": 4,
+    "input_tokens": 4066,
+    "total_tokens": 6975,
+    "requests_remaining": 12,
+    "tokens_remaining": 5025,
+    "stopped_reason": null
+  },
+  "artifact_paths": {
+    "json": "C:\\MEDHA\\benchmark\\runs\\paired_20261216T053737_211277Z_bb309515\\results.json",
+    "csv": "C:\\MEDHA\\benchmark\\runs\\paired_20261216T053737_211277Z_bb309515\\results.csv",
+    "summary": "C:\\MEDHA\\benchmark\\runs\\paired_20261216T053737_211277Z_bb309515\\evaluation_summary.md"
+  }
+}

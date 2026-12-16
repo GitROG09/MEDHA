@@ -3,6 +3,10 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from config import settings
+from models.execution_policy import ExecutionMode
+from models.execution_policy import get_execution_mode_profile
+
 
 ProviderName = Literal["groq", "gemini", "groq_gemini"]
 
@@ -14,14 +18,18 @@ class ExecutionSubmission(BaseModel):
     provider: Optional[ProviderName] = None
     source_urls: List[str] = Field(default_factory=list, max_length=10)
     max_specialists: Optional[int] = Field(default=None, ge=1)
-    execution_mode: Optional[Literal["lite", "balanced", "full"]] = None
+    execution_mode: Optional[ExecutionMode] = None
 
     @model_validator(mode="after")
-    def validate_specialist_count(self):
-        if self.max_specialists is not None and self.provider != "groq_gemini":
-            raise ValueError("max_specialists is only supported by the combined provider")
-        if self.execution_mode is not None and self.provider != "groq_gemini":
-            raise ValueError("execution_mode is only supported by the combined provider")
+    def validate_specialist_limit(self):
+        if self.max_specialists is None:
+            return self
+        mode = self.execution_mode or settings.MEDHA_EXECUTION_MODE
+        limit = get_execution_mode_profile(mode).max_specialists
+        if self.max_specialists > limit:
+            raise ValueError(
+                "max_specialists exceeds the selected execution mode limit"
+            )
         return self
 
     @field_validator("task")
@@ -95,6 +103,7 @@ class ExecutionStatusResponse(BaseModel):
 
 class ExecutionDetailResponse(ExecutionSummary):
     final_answer: Optional[str] = None
+    synthesis_audit: Optional[Dict[str, Any]] = None
     task_plan: Optional[Dict[str, Any]] = None
     task_results: Optional[List[Dict[str, Any]]] = None
     generated_agents: Optional[List[Dict[str, Any]]] = None
@@ -126,13 +135,16 @@ class HealthResponse(BaseModel):
 class SettingsResponse(BaseModel):
     version: str
     default_provider: str
-    execution_mode: str
+    execution_mode: ExecutionMode
+    max_specialists_per_execution: int
     max_concurrency: int
     max_repair_iterations: int
     effective_repair_iterations: int
     execution_timeout_seconds: float
     max_input_tokens_per_task: int
     max_output_tokens_per_call: int
+    max_total_tokens_per_task: int
+    zero_cost_policy_enabled: bool
     storage_mode: str
     logging_level: str
     providers: List[Dict[str, Any]]

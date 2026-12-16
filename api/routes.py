@@ -31,6 +31,7 @@ from api.schemas import (
 from api.security import sanitize_payload
 from config import settings
 from models.execution_policy import get_execution_mode_profile
+from utils.cost_policy import provider_readiness
 
 
 router = APIRouter(prefix="/api")
@@ -42,22 +43,36 @@ def _manager(request: Request) -> WebExecutionManager:
 
 
 def _provider_metadata() -> list[dict]:
-    return [
-        {
-            "id": "groq",
-            "model": settings.GROQ_MODEL,
-            "configured": bool(settings.GROQ_API_KEY and settings.GROQ_MODEL),
-            "configuration_status": "configured" if settings.GROQ_API_KEY and settings.GROQ_MODEL else "missing",
+    metadata = []
+    for provider, model, key, confirmed, free_models in (
+        (
+            "groq",
+            settings.GROQ_MODEL,
+            settings.GROQ_API_KEY,
+            settings.MEDHA_GROQ_FREE_TIER_CONFIRMED,
+            settings.MEDHA_GROQ_FREE_MODELS,
+        ),
+        (
+            "gemini",
+            settings.GEMINI_MODEL,
+            settings.GEMINI_API_KEY,
+            settings.MEDHA_GEMINI_FREE_TIER_CONFIRMED,
+            settings.MEDHA_GEMINI_FREE_MODELS,
+        ),
+    ):
+        readiness = provider_readiness(provider, model=model, api_key=key)
+        configured = bool(key and model)
+        metadata.append({
+            "id": provider,
+            "model": model,
+            "configured": configured,
+            "configuration_status": "configured" if configured else "missing",
             "verification_status": "not_checked",
-        },
-        {
-            "id": "gemini",
-            "model": settings.GEMINI_MODEL,
-            "configured": bool(settings.GEMINI_API_KEY and settings.GEMINI_MODEL),
-            "configuration_status": "configured" if settings.GEMINI_API_KEY and settings.GEMINI_MODEL else "missing",
-            "verification_status": "not_checked",
-        },
-    ]
+            "free_tier_confirmed": confirmed,
+            "model_free_tier_approved": model in free_models if model else False,
+            **readiness.as_dict(),
+        })
+    return metadata
 
 
 def _find_persisted(execution_id: str) -> Optional[dict]:
@@ -265,12 +280,15 @@ async def safe_settings():
         "version": VERSION,
         "default_provider": settings.LLM_PROVIDER,
         "execution_mode": settings.MEDHA_EXECUTION_MODE,
+        "max_specialists_per_execution": settings.MAX_SPECIALISTS_PER_EXECUTION,
         "max_concurrency": settings.MAX_CONCURRENT_AGENTS,
         "max_repair_iterations": settings.MAX_REPAIR_ITERATIONS,
         "effective_repair_iterations": profile.repair_iterations or 0,
         "execution_timeout_seconds": settings.EXECUTION_TIMEOUT_SECONDS,
         "max_input_tokens_per_task": settings.MAX_INPUT_TOKENS_PER_TASK,
         "max_output_tokens_per_call": settings.MAX_OUTPUT_TOKENS_PER_CALL,
+        "max_total_tokens_per_task": settings.MAX_TOTAL_TOKENS_PER_TASK,
+        "zero_cost_policy_enabled": settings.MEDHA_ZERO_COST_POLICY_ENABLED,
         "storage_mode": settings.MEDHA_STORAGE_MODE,
         "logging_level": settings.LOG_LEVEL,
         "providers": _provider_metadata(),

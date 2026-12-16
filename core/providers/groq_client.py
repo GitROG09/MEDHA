@@ -34,6 +34,7 @@ from utils.retry import (
     extract_status_code,
 )
 from utils.token_tracker import TokenTracker
+from utils.cost_policy import conservative_token_estimate
 
 logger = get_logger("groq_client")
 T = TypeVar("T", bound=BaseModel)
@@ -163,6 +164,11 @@ class GroqClient(BaseLLMClient):
                 attempt_recorders.get(attempt_number, []),
                 error,
             )
+            self.stop_execution_after_retry_exhaustion(
+                attempt_number,
+                max_retries,
+                error,
+            )
 
         async def _call() -> str:
             nonlocal retry_attempt, wire_attempt
@@ -188,6 +194,13 @@ class GroqClient(BaseLLMClient):
                 temperature=temp,
                 timeout_seconds=timeout_seconds,
                 attempt_recorders=attempt_recorders.setdefault(retry_attempt, []),
+                estimated_input_tokens=conservative_token_estimate(
+                    "\n".join(
+                        f"{message['role']}: {message['content']}"
+                        for message in messages
+                    )
+                ),
+                reserved_output_tokens=output_limit,
             )
 
             content = ""
@@ -253,6 +266,11 @@ class GroqClient(BaseLLMClient):
                 attempt_recorders.get(attempt_number, []),
                 error,
             )
+            self.stop_execution_after_retry_exhaustion(
+                attempt_number,
+                max_retries,
+                error,
+            )
 
         async def _call() -> T:
             nonlocal retry_attempt, wire_attempt
@@ -290,6 +308,13 @@ class GroqClient(BaseLLMClient):
                     temperature=temp,
                     timeout_seconds=timeout_seconds,
                     attempt_recorders=attempt_recorders.setdefault(retry_attempt, []),
+                    estimated_input_tokens=conservative_token_estimate(
+                        "\n".join(
+                            f"{message['role']}: {message['content']}"
+                            for message in messages
+                        )
+                    ),
+                    reserved_output_tokens=output_limit,
                 )
 
             # Try JSON mode first where supported. The fallback is a distinct provider request.
@@ -324,7 +349,7 @@ class GroqClient(BaseLLMClient):
                 clean_dict = parse_json_safely(raw_text)
                 return response_schema.model_validate(clean_dict)
             except Exception as err:
-                logger.warning(f"Initial schema validation failed: {err}. Raw text: {raw_text[:200]}")
+                logger.warning("Initial schema validation failed (%s).", type(err).__name__)
                 try:
                     return response_schema.model_validate_json(raw_text)
                 except Exception as final_err:

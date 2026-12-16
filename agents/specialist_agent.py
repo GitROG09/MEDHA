@@ -21,7 +21,18 @@ class SpecialistOutputSchema(BaseModel):
         description="Concise technical deliverable, at most 650 words; avoid repeating the structured lists",
     )
     findings: List[str] = Field(default_factory=list, max_length=8, description="Up to 8 core proposals, decisions, or results")
-    claims: List[str] = Field(default_factory=list, max_length=8, description="Up to 8 factual assertions requiring verification")
+    claims: List[str] = Field(
+        default_factory=list,
+        max_length=8,
+        description="Up to 8 atomic factual assertions requiring independent verification; do not turn assumptions into facts",
+    )
+    constraint_assessments: List[str] = Field(
+        default_factory=list,
+        description=(
+            "For decision tasks, one concise assessment per explicit hard constraint, comparing each option "
+            "as SATISFIED, VIOLATED, or UNKNOWN using only supplied facts"
+        ),
+    )
     evidence_references: List[str] = Field(default_factory=list, max_length=8, description="Up to 8 exact evidence references supporting claims")
     assumptions: List[str] = Field(default_factory=list, max_length=8, description="Up to 8 underlying assumptions")
     unresolved_questions: List[str] = Field(default_factory=list, max_length=8, description="Up to 8 open questions, risks, or caveats")
@@ -29,6 +40,7 @@ class SpecialistOutputSchema(BaseModel):
     @field_validator(
         "findings",
         "claims",
+        "constraint_assessments",
         "evidence_references",
         "assumptions",
         "unresolved_questions",
@@ -76,16 +88,31 @@ class SpecialistAgent(BaseAgent):
             f"Your specific objective is: {self.objective}\n"
             f"Guidelines and Instructions: {self.instructions or 'Provide rigorous, evidence-grounded analysis.'}\n\n"
             f"CRITICAL VERIFICATION RULES:\n"
-            f"1. Clearly separate established facts from working assumptions and inferences.\n"
-            f"2. Every concrete assertion (performance metrics, architectural limits, trade-offs, security postures) "
-            f"must be presented as a verifiable claim.\n"
-            f"3. Do not invent fake research papers, URLs, or benchmarks. If a number is an estimate, state it as an assumption.\n"
-            f"4. Highlight any edge cases, risks, or unresolved questions that require attention."
+            f"1. The user task and registered source excerpts are the only task-specific sources of fact. Label "
+            f"what they state as supplied facts; label deductions as inferences; label unsupported premises as "
+            f"assumptions or unknowns.\n"
+            f"2. Never invent costs, measurements, percentages, service levels, dates, or other numerical evidence. "
+            f"Use a number only when supplied or when you show the calculation from supplied values; otherwise mark "
+            f"it UNKNOWN and do not use it to support a conclusion.\n"
+            f"3. For a recommendation, enumerate every explicit hard constraint and compare each option against "
+            f"each constraint as SATISFIED, VIOLATED, or UNKNOWN. A constraint marked UNKNOWN is not satisfied; "
+            f"do not call an option feasible or recommend it as constraint-compliant unless all hard constraints "
+            f"are satisfied by supplied facts.\n"
+            f"4. Every concrete factual assertion must be a claim requiring verification. Do not invent citations, "
+            f"URLs, research, benchmarks, or empirical measurements.\n"
+            f"5. Preserve uncertainty and list material unknowns instead of silently resolving them."
         )
 
     def _build_execution_prompt(self, context: Optional[Dict[str, Any]] = None) -> str:
         context_str = ""
         if context:
+            task_description = context.get("task_description")
+            if task_description:
+                context_str += (
+                    "\n\n### Original User Task (authoritative facts and constraints):\n"
+                    f"{task_description}\n"
+                )
+
             # If there are upstream dependencies or shared context
             upstream_results = context.get("upstream_results", [])
             if upstream_results:
@@ -129,6 +156,8 @@ class SpecialistAgent(BaseAgent):
             f"- 'deliverable': comprehensive technical explanation and recommendations\n"
             f"- 'findings': list of key analytical conclusions\n"
             f"- 'claims': list of specific factual, architectural, or performance claims requiring verification\n"
+            f"- 'constraint_assessments': for decision tasks, one concise entry per explicit hard constraint; "
+            f"compare each option as SATISFIED, VIOLATED, or UNKNOWN and cite only supplied facts\n"
             f"- 'evidence_references': list of exact Evidence IDs from the retrieved excerpts that support your claims; "
             f"do not invent IDs, URLs, or references\n"
             f"- 'assumptions': list of explicitly acknowledged assumptions\n"
@@ -141,7 +170,6 @@ class SpecialistAgent(BaseAgent):
 
     async def _recover_structured_output(
         self,
-        prompt: str,
         system_instruction: str,
         original_error: LLMStructuredOutputError,
     ) -> SpecialistOutputSchema:
@@ -149,10 +177,10 @@ class SpecialistAgent(BaseAgent):
         correction_raw_text = ""
 
         correction_prompt = (
-            f"{prompt}\n\nThe previous response failed schema validation: "
-            f"{original_error.validation_error}\n"
-            "Correct the JSON to match the required schema exactly. Preserve key findings and claims concisely; "
-            "omit repeated explanation and do not invent missing information. Previous response:\n"
+            "Correct the previous response to match the required JSON schema exactly. Preserve its supported "
+            "content concisely; do not add facts, figures, assumptions, or conclusions. "
+            f"Schema validation issue: {original_error.validation_error}\n"
+            "Previous response:\n"
             f"{original_error.raw_text}"
         )
 
@@ -231,18 +259,24 @@ class SpecialistAgent(BaseAgent):
                     f"Agent [{self.role}] structured output validation failed; attempting bounded recovery."
                 )
                 structured_out = await self._recover_structured_output(
-                    prompt, system_instruction, validation_error
+                    system_instruction, validation_error
                 )
 
             deliverable = structured_out.deliverable
             findings = structured_out.findings
+            findings.extend(
+                f"Hard-constraint assessment: {assessment}"
+                for assessment in structured_out.constraint_assessments
+            )
             claims = structured_out.claims
             ev_refs = structured_out.evidence_references
             assumptions = structured_out.assumptions
             questions = structured_out.unresolved_questions
         except Exception as error:
             logger.error(
-                f"Agent [{self.role}] execution failed [{type(error).__name__}]: {error}"
+                "Agent [%s] execution failed (%s).",
+                self.role,
+                type(error).__name__,
             )
             self.update_status(AgentStatus.FAILED)
             self.last_execution_duration = round(time.perf_counter() - start_time, 3)

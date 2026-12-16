@@ -8,6 +8,7 @@ export type ExecutionStatus =
   | "UNKNOWN";
 
 export type ExecutionProvider = "groq" | "gemini" | "groq_gemini";
+export type ExecutionModeValue = "lite" | "balanced" | "full";
 
 export interface ProviderInfo {
   id: "groq" | "gemini";
@@ -15,18 +16,26 @@ export interface ProviderInfo {
   configured: boolean;
   configuration_status: "configured" | "missing";
   verification_status: "not_checked";
+  free_tier_confirmed: boolean;
+  model_free_tier_approved: boolean;
+  ready: boolean;
+  readiness_status: string;
+  readiness_message: string;
 }
 
 export interface SystemSettings {
   version: string;
   default_provider: "groq" | "gemini";
-  execution_mode: "lite" | "balanced" | "full";
+  execution_mode: ExecutionModeValue;
+  max_specialists_per_execution: number;
   max_concurrency: number;
   max_repair_iterations: number;
   effective_repair_iterations: number;
   execution_timeout_seconds: number;
   max_input_tokens_per_task: number;
   max_output_tokens_per_call: number;
+  max_total_tokens_per_task: number;
+  zero_cost_policy_enabled: boolean;
   storage_mode: string;
   logging_level: string;
   token_usage_available: boolean;
@@ -44,7 +53,7 @@ export interface ExecutionSummary {
   specialist_count?: number | null;
   provider?: string | null;
   model?: string | null;
-  execution_mode?: "single_pass" | "lite" | "balanced" | "full";
+  execution_mode?: "single_pass" | ExecutionModeValue;
   request_count?: number | null;
   retry_count?: number | null;
   claim_support_rate?: number | null;

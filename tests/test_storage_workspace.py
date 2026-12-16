@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -363,17 +364,51 @@ async def test_ephemeral_cli_success_and_failure_do_not_write_reports(
 
     monkeypatch.setattr("main._print_execution_diagnostics", capture_diagnostics)
 
-    response = MagicMock()
-    response.text = "CLI answer"
-    response.usage_metadata = SimpleNamespace(
-        prompt_token_count=4,
-        candidates_token_count=3,
-        total_token_count=7,
-        cached_content_token_count=None,
-    )
+    async def generate_content(model, contents, config=None):
+        if fail_generation:
+            raise RuntimeError("private generation failure")
+        schema_name = getattr(getattr(config, "response_schema", None), "__name__", None)
+        if schema_name == "TaskPlan":
+            response_text = json.dumps({
+                "task": "CLI task",
+                "subtasks": [{
+                    "id": "T1",
+                    "role": "CLI Specialist",
+                    "objective": "Complete the requested analysis",
+                    "dependencies": [],
+                }],
+            })
+        elif schema_name == "SpecialistOutputSchema":
+            response_text = json.dumps({
+                "deliverable": "CLI answer",
+                "findings": ["A bounded finding."],
+                "claims": ["A bounded claim."],
+            })
+        elif schema_name == "BatchReviewSchema":
+            claim_match = re.search(r"\[ID:\s*([^\]]+)\]", str(contents))
+            assert claim_match is not None
+            response_text = json.dumps({
+                "reviews": [{
+                    "claim_id": claim_match.group(1).strip(),
+                    "decision": "UNVERIFIABLE",
+                    "reasoning": "No registered evidence was supplied.",
+                }],
+            })
+        else:
+            response_text = "CLI answer"
+        return SimpleNamespace(
+            text=response_text,
+            parsed=None,
+            usage_metadata=SimpleNamespace(
+                prompt_token_count=4,
+                candidates_token_count=3,
+                total_token_count=7,
+                cached_content_token_count=None,
+            ),
+        )
+
     orchestrator.client._client.aio.models.generate_content = AsyncMock(
-        side_effect=RuntimeError("private generation failure") if fail_generation else None,
-        return_value=response,
+        side_effect=generate_content,
     )
     monkeypatch.setattr("main.MedhaOrchestrator", lambda **kwargs: orchestrator)
 
@@ -393,7 +428,7 @@ async def test_ephemeral_cli_success_and_failure_do_not_write_reports(
 
 
 @pytest.mark.asyncio
-async def test_cli_ignores_deprecated_execution_mode(monkeypatch, tmp_path, capsys):
+async def test_cli_passes_selected_execution_mode_to_orchestrator(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(settings, "MEDHA_STORAGE_MODE", "ephemeral")
     monkeypatch.setattr("main.validate_settings", lambda: None)
     orchestrator = _mock_orchestrator(monkeypatch, tmp_path)
@@ -401,7 +436,7 @@ async def test_cli_ignores_deprecated_execution_mode(monkeypatch, tmp_path, caps
         execution_id="exec_lite_cli",
         task="safe task",
         final_answer="safe answer",
-        execution_mode="single_pass",
+        execution_mode="lite",
         cleanup_verified=True,
     ))
     constructor_args = {}
@@ -414,9 +449,33 @@ async def test_cli_ignores_deprecated_execution_mode(monkeypatch, tmp_path, caps
 
     await run_single_task("safe task", execution_mode="lite")
 
-    assert "execution_mode" not in constructor_args
+    assert constructor_args["execution_mode"] == "lite"
     assert orchestrator.run_task.await_args.kwargs["storage_mode"] == "ephemeral"
-    assert "Execution mode: lite" not in capsys.readouterr().out
+    capsys.readouterr()
+
+
+@pytest.mark.asyncio
+async def test_cli_reports_sanitized_partial_results_on_cancellation(monkeypatch, capsys):
+    monkeypatch.setattr("main.validate_settings", lambda: None)
+    cancellation = asyncio.CancelledError()
+    cancellation.partial_result = {
+        "final_answer": "Execution cancelled; results are unverified.",
+        "task_results": [{
+            "subtask_id": "T1",
+            "status": "COMPLETED",
+            "output": "Completed result with gsk_123456789012345678901234.",
+        }],
+    }
+    orchestrator = SimpleNamespace(run_task=AsyncMock(side_effect=cancellation))
+    monkeypatch.setattr("main.MedhaOrchestrator", lambda **kwargs: orchestrator)
+
+    with pytest.raises(SystemExit) as error:
+        await run_single_task("cancelled task")
+
+    output = capsys.readouterr().out
+    assert error.value.code == 130
+    assert "synthesis/review may be incomplete" in output
+    assert "Completed result with [REDACTED]." in output
 
 
 def test_cli_rejects_execution_mode_for_benchmark(monkeypatch):

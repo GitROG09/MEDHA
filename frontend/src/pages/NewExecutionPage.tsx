@@ -8,12 +8,13 @@ import type { ExecutionProvider, SystemSettings } from "../types";
 export default function NewExecutionPage() {
   const { systemSettings, backendConnected } = useOutletContext<WorkspaceContext>();
   const navigate = useNavigate();
-  const configuredProviders = systemSettings?.providers.filter((provider) => provider.configured) ?? [];
-  const combinedProviderAvailable = configuredProviders.some((item) => item.id === "groq")
-    && configuredProviders.some((item) => item.id === "gemini");
-  const initialProvider = systemSettings?.default_provider && configuredProviders.some((item) => item.id === systemSettings.default_provider)
+  const providers = systemSettings?.providers ?? [];
+  const readyProviders = providers.filter((provider) => provider.ready);
+  const combinedProviderAvailable = readyProviders.some((item) => item.id === "groq")
+    && readyProviders.some((item) => item.id === "gemini");
+  const initialProvider = systemSettings?.default_provider && readyProviders.some((item) => item.id === systemSettings.default_provider)
     ? systemSettings.default_provider
-    : configuredProviders[0]?.id ?? "groq";
+    : readyProviders[0]?.id ?? "groq";
   const [task, setTask] = useState("");
   const [provider, setProvider] = useState<ExecutionProvider>(initialProvider);
   const combinedSelected = provider === "groq_gemini";
@@ -22,12 +23,17 @@ export default function NewExecutionPage() {
   );
   const [modeTouched, setModeTouched] = useState(false);
   const [specialistCount, setSpecialistCount] = useState(3);
-  const specialistLimit = Math.max(1, systemSettings?.max_concurrency ?? 1);
+  const specialistLimit = Math.max(1, systemSettings?.max_specialists_per_execution ?? 3);
   const modeSpecialistLimit = executionMode === "lite"
     ? 2
     : executionMode === "balanced" ? 3 : specialistLimit;
   const effectiveSpecialistLimit = Math.max(1, Math.min(specialistLimit, modeSpecialistLimit));
   const selectedSpecialistCount = Math.max(1, Math.min(specialistCount, effectiveSpecialistLimit));
+  const modeDescription = executionMode === "lite"
+    ? "Up to 2 specialists with lightweight independent verification; repair is disabled."
+    : executionMode === "balanced"
+      ? "Up to 3 specialists with claim-level review and bounded targeted repair."
+      : "Up to the configured specialist cap with adversarial review, bounded deliberation, and repair.";
   const [sources, setSources] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -35,7 +41,7 @@ export default function NewExecutionPage() {
   useEffect(() => {
     if (!systemSettings) return;
     if (!modeTouched) setExecutionMode(systemSettings.execution_mode);
-    const available = systemSettings.providers.filter((item) => item.configured);
+    const available = systemSettings.providers.filter((item) => item.ready);
     const providerAvailable = provider === "groq_gemini"
       ? available.some((item) => item.id === "groq") && available.some((item) => item.id === "gemini")
       : available.some((item) => item.id === provider);
@@ -60,11 +66,11 @@ export default function NewExecutionPage() {
       setError("The MEDHA API is unavailable. No execution was submitted.");
       return;
     }
-    const providerConfigured = provider === "groq_gemini"
+    const providerReady = provider === "groq_gemini"
       ? combinedProviderAvailable
-      : configuredProviders.some((item) => item.id === provider);
-    if (!providerConfigured) {
-      setError("Select a provider that is configured on the backend.");
+      : readyProviders.some((item) => item.id === provider);
+    if (!providerReady) {
+      setError("Select a provider explicitly permitted by the zero-cost policy.");
       return;
     }
     setSubmitting(true);
@@ -74,10 +80,8 @@ export default function NewExecutionPage() {
         task: task.trim(),
         provider,
         source_urls: sources.split(/\r?\n/).map((url) => url.trim()).filter(Boolean),
-        ...(combinedSelected ? {
-          max_specialists: selectedSpecialistCount,
-          execution_mode: executionMode,
-        } : {}),
+        max_specialists: selectedSpecialistCount,
+        execution_mode: executionMode,
       });
       navigate(`/executions/${encodeURIComponent(accepted.execution_id)}`);
     } catch (cause) {
@@ -89,10 +93,10 @@ export default function NewExecutionPage() {
   return (
     <>
       <div className="page-heading">
-        <div><div className="eyebrow">TASK SUBMISSION</div><h2>Start an execution</h2><p>{combinedSelected ? "Groq plans the work; Gemini executes it through the orchestrated workflow." : "Describe the outcome and constraints. MEDHA will generate a direct answer from the selected provider."}</p></div>
+        <div><div className="eyebrow">TASK SUBMISSION</div><h2>Start an execution</h2><p>{combinedSelected ? "Groq plans the work; Gemini handles specialist execution, with Groq synthesizing the result." : "MEDHA plans the work, creates dynamic specialists, and synthesizes their results using the selected provider."}</p></div>
       </div>
       {!systemSettings && <div className="form-note" style={{ marginBottom: 14 }}>Backend settings are loading or unavailable. Execution settings are not guessed.</div>}
-      {systemSettings && configuredProviders.length === 0 && <div className="form-error" style={{ marginBottom: 14 }}>No supported provider is configured on the backend. Configure Groq or Gemini before submitting a task.</div>}
+      {systemSettings && readyProviders.length === 0 && <div className="form-error" style={{ marginBottom: 14 }}>No provider is ready under the zero-cost policy. Confirm free-tier eligibility and explicitly allowlist a free-tier model in backend configuration.</div>}
       <form className="panel" onSubmit={submit}>
         <div className="panel-header"><h3>Task brief</h3><span className="mono">{task.length.toLocaleString()} / 20,000</span></div>
         <div className="panel-body">
@@ -104,13 +108,14 @@ export default function NewExecutionPage() {
             </div>
             <div className="form-field">
               <label htmlFor="provider">Provider</label>
-              <select id="provider" className="select-input" value={provider} onChange={(event) => setProvider(event.target.value as ExecutionProvider)} disabled={!configuredProviders.length}>
-                {configuredProviders.map((item) => <option value={item.id} key={item.id}>{item.id === "groq" ? "Groq" : "Google Gemini"} · {item.model}</option>)}
+              <select id="provider" className="select-input" value={provider} onChange={(event) => setProvider(event.target.value as ExecutionProvider)} disabled={!readyProviders.length}>
+                {providers.map((item) => <option value={item.id} key={item.id} disabled={!item.ready}>{item.id === "groq" ? "Groq" : "Google Gemini"} · {item.model || "model unavailable"} · {item.readiness_status.replaceAll("_", " ")}</option>)}
                 {combinedProviderAvailable && <option value="groq_gemini">Groq planning + Gemini execution</option>}
               </select>
-              <small>{combinedSelected ? "Uses multiple provider requests for planning and execution. Both providers must be configured." : "Only providers with backend configuration are selectable. Credentials are never returned to the browser."}</small>
+              <small>{combinedSelected ? "Groq handles planning and synthesis; Gemini handles specialists. Both providers must be zero-cost ready." : "Only explicitly confirmed free-tier configurations and allowlisted models may execute. Provider billing status is not independently verified."}</small>
+              {providers.length > 0 && <small>{providers.map((item) => `${item.id}: ${item.readiness_message}`).join(" ")}</small>}
             </div>
-              {combinedSelected && <div className="form-field">
+            <div className="form-field">
                 <label htmlFor="execution-mode">Execution mode</label>
                 <select
                   id="execution-mode"
@@ -125,9 +130,9 @@ export default function NewExecutionPage() {
                   <option value="balanced">Balanced</option>
                   <option value="full">Advanced</option>
                 </select>
-                <small>The selected mode sets specialist and orchestration limits.</small>
-              </div>}
-            {combinedSelected && <div className="form-field">
+                <small>{modeDescription}</small>
+            </div>
+            <div className="form-field">
               <label htmlFor="max-specialists">Number of specialists</label>
               <input
                 id="max-specialists"
@@ -139,8 +144,8 @@ export default function NewExecutionPage() {
                 value={selectedSpecialistCount}
                 onChange={(event) => setSpecialistCount(Number(event.target.value))}
               />
-              <small>The planner can create up to this many specialists; mode/backend limit: {effectiveSpecialistLimit}.</small>
-            </div>}
+              <small>The planner can create up to this many specialists; concurrent workers are limited to {systemSettings?.max_concurrency ?? "the configured limit"}.</small>
+            </div>
             <div className="form-field full">
               <label htmlFor="source-urls"><span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}><Paperclip size={14} /> Approved source URLs</span></label>
               <textarea id="source-urls" className="text-area" style={{ minHeight: 75 }} value={sources} onChange={(event) => setSources(event.target.value)} placeholder="https://… (one credential-free HTTPS URL per line)" />
@@ -150,7 +155,7 @@ export default function NewExecutionPage() {
           {error && <div className="form-error" role="alert" style={{ marginTop: 16 }}>{error}</div>}
           <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 12, marginTop: 20 }}>
             <span className="metric-note">Execution storage mode: {systemSettings?.storage_mode ?? "Unavailable"}.</span>
-            <button type="submit" className="button-primary" disabled={submitting || !backendConnected || configuredProviders.length === 0}>
+            <button type="submit" className="button-primary" disabled={submitting || !backendConnected || readyProviders.length === 0}>
               {submitting ? <><LoaderCircle size={15} className="spin" /> Submitting…</> : <>Submit execution <ArrowRight size={15} /></>}
             </button>
           </div>

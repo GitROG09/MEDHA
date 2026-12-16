@@ -143,7 +143,9 @@ def test_reviewer_instruction_follows_verification_mode(monkeypatch):
     from config import settings
 
     monkeypatch.setattr(settings, "VERIFICATION_MODE", "strict")
-    assert reviewer_system_instruction() == REVIEWER_SYSTEM_INSTRUCTION
+    instruction = reviewer_system_instruction()
+    assert instruction.startswith(REVIEWER_SYSTEM_INSTRUCTION)
+    assert "Acceptance remains strict." in instruction
     monkeypatch.setattr(settings, "VERIFICATION_MODE", "general")
     assert reviewer_system_instruction().endswith(GENERAL_KNOWLEDGE_ADDENDUM)
 

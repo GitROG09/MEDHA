@@ -1,3 +1,4 @@
+import json
 from typing import Any, Optional, Type, TypeVar
 from google import genai
 from google.genai import types
@@ -24,6 +25,7 @@ from utils.retry import (
     execute_with_retry,
 )
 from utils.token_tracker import TokenTracker
+from utils.cost_policy import conservative_token_estimate
 
 logger = get_logger("gemini_client")
 T = TypeVar("T", bound=BaseModel)
@@ -109,6 +111,11 @@ class GeminiClient(BaseLLMClient):
                 attempt_recorders.get(attempt_number, []),
                 error,
             )
+            self.stop_execution_after_retry_exhaustion(
+                attempt_number,
+                max_retries,
+                error,
+            )
 
         async def _call():
             nonlocal retry_attempt
@@ -126,6 +133,10 @@ class GeminiClient(BaseLLMClient):
                 temperature=temp,
                 timeout_seconds=timeout_seconds,
                 attempt_recorders=attempt_recorders.setdefault(retry_attempt, []),
+                estimated_input_tokens=conservative_token_estimate(
+                    f"system_instruction={system_instruction or ''}\ncontents={prompt}"
+                ),
+                reserved_output_tokens=output_limit,
             )
             if not response.text:
                 raise LLMClientError("Empty response returned by Gemini model", status_code=500)
@@ -178,6 +189,11 @@ class GeminiClient(BaseLLMClient):
                 attempt_recorders.get(attempt_number, []),
                 error,
             )
+            self.stop_execution_after_retry_exhaustion(
+                attempt_number,
+                max_retries,
+                error,
+            )
 
         async def _call() -> T:
             nonlocal retry_attempt
@@ -195,6 +211,15 @@ class GeminiClient(BaseLLMClient):
                 temperature=temp,
                 timeout_seconds=timeout_seconds,
                 attempt_recorders=attempt_recorders.setdefault(retry_attempt, []),
+                estimated_input_tokens=conservative_token_estimate(
+                    "system_instruction="
+                    + (system_instruction or "")
+                    + "\ncontents="
+                    + prompt
+                    + "\nresponse_schema="
+                    + json.dumps(response_schema.model_json_schema(), sort_keys=True)
+                ),
+                reserved_output_tokens=output_limit,
             )
 
             parsed = getattr(response, "parsed", None)
@@ -212,7 +237,7 @@ class GeminiClient(BaseLLMClient):
                 clean_dict = parse_json_safely(raw_text)
                 return response_schema.model_validate(clean_dict)
             except Exception as e:
-                logger.warning(f"Initial schema validation failed: {e}. Raw text: {raw_text[:200]}")
+                logger.warning("Initial schema validation failed (%s).", type(e).__name__)
                 try:
                     return response_schema.model_validate_json(raw_text)
                 except Exception as final_err:

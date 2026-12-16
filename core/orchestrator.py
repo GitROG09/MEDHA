@@ -1,45 +1,71 @@
 import asyncio
+import hashlib
 import math
+from functools import partial
+import sys
 import time
 from contextlib import asynccontextmanager
-from typing import Any, Callable, Dict, List, Literal, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 
 from communication.message_bus import MessageBus
 from communication.deliberation_coordinator import DeliberationCoordinator
-from communication.deliberation_policy import temporary_claim_reference
+from agents.synthesizer_agent import SynthesizerAgent
+from communication.deliberation_policy import DeliberationPolicy, temporary_claim_reference
 from communication.shared_context import SharedContext
 from config import settings
 from config.settings import (
     EXECUTION_TIMEOUT_SECONDS,
-    MAX_CONCURRENT_AGENTS,
     MAX_REPAIR_ITERATIONS,
     validate_settings,
 )
 from core.agent_factory import AgentFactory
 from core.execution_engine import ExecutionEngine
-from core.llm_client import BaseLLMClient, create_llm_client
+from core.llm_client import BaseLLMClient, create_stage_clients
 from core.planner import TaskPlanner
 from core.workflow import WorkflowState, WorkflowTracker
-from models.execution_policy import ExecutionMode, OrchestrationPolicy, get_execution_mode_profile
-from models.deliberation_models import DeliberationReport, DeliberationTerminationReason
+from models.execution_policy import (
+    ExecutionMode,
+    OrchestrationPolicy,
+    get_execution_mode_profile,
+)
+from models.deliberation_models import (
+    DeliberationReport,
+    DeliberationResponseOutcome,
+    DeliberationTerminationReason,
+    DeliberationTriggerType,
+)
 from models.execution_events import ExecutionEvent, ExecutionEventType
 from models.frozen_plan import FrozenTaskPlan
 from models.provider_call import AccountingContext, AccountingSnapshot, ProviderCallRecord
 from models.schemas import BaseSchema, ClaimStatus, EvidenceSourceType, TaskStatus
 from models.task_models import TaskPlan, TaskResult
-from models.verification_models import Claim, Evidence, RepairAttempt, ReviewFeedback
+from models.verification_models import (
+    Claim,
+    Evidence,
+    RepairAttempt,
+    RepairSummary,
+    ReviewFeedback,
+    VerificationReport,
+)
 from utils.helpers import generate_id, utcnow_iso
 from utils.logger import ExecutionRecord, get_logger
 from utils.privacy import active_storage_mode, current_storage_mode, storage_mode_context
 from utils.retry import (
-    LLMBudgetExceededError,
     LLMAuthError,
-    LLMQuotaExhaustedError,
+    LLMBudgetExceededError,
+    LLMCostPolicyError,
+    LLMError,
+    LLMNetworkError,
+    LLMRateLimitError,
     LLMServerError,
+    LLMQuotaStateUnknownError,
+    LLMQuotaExhaustedError,
     LLMTimeoutError,
+    user_safe_error_message,
 )
 from utils.token_tracker import TokenTracker
+from utils.cost_policy import active_execution_budget, budgeted_execution
 from storage.workspace import CleanupResult, ExecutionWorkspace, ExecutionWorkspaceManager
 from verification.adversarial_reviewer import AdversarialReviewer
 from verification.claim_extractor import ClaimExtractor
@@ -49,9 +75,136 @@ from verification.repair_engine import RepairEngine
 logger = get_logger("orchestrator")
 
 
+async def _await_shielded(
+    awaitable: Awaitable[Any],
+    *,
+    propagate_cancellation: bool = True,
+) -> Any:
+    task = asyncio.ensure_future(awaitable)
+    cancellation: Optional[asyncio.CancelledError] = None
+    while True:
+        try:
+            result = await asyncio.shield(task)
+            break
+        except asyncio.CancelledError as error:
+            if task.done():
+                result = task.result()
+                break
+            cancellation = cancellation or error
+    if cancellation is not None and propagate_cancellation:
+        raise cancellation
+    return result
+
+
 def _estimate_token_count(text: str) -> int:
     """Conservative local estimate; provider-reported usage remains authoritative."""
     return math.ceil(len(text.encode("utf-8")) / 4) if text else 0
+
+
+def _stable_evidence_id(result: TaskResult, evidence_item: Dict[str, Any]) -> str:
+    source_identity = "|".join(
+        str(value or "").strip()
+        for value in (
+            result.subtask_id,
+            result.role,
+            evidence_item.get("source_identifier"),
+            evidence_item.get("source_reference") or evidence_item.get("reference"),
+            evidence_item.get("supporting_content") or evidence_item.get("reference"),
+        )
+    )
+    return "ev_" + hashlib.sha256(source_identity.encode("utf-8")).hexdigest()[:24]
+
+
+def _result_evidence(result: TaskResult) -> List[Evidence]:
+    """Construct the same provenance-preserving records before and after claim extraction."""
+    records: List[Evidence] = []
+    for item in result.evidence_items:
+        reference = item.get("reference") if isinstance(item, dict) else str(item)
+        if not reference:
+            continue
+        trusted = (
+            isinstance(item, dict) and item.get("source") == "retrieved_source"
+            and bool(item.get("chunk_id")) and bool(item.get("source_id"))
+            and bool(item.get("supporting_content"))
+        )
+        try:
+            requested_source = EvidenceSourceType(item.get("source_type")) if trusted else None
+        except ValueError:
+            requested_source = None
+        source = requested_source if requested_source in {
+            EvidenceSourceType.USER_PROVIDED_ARTIFACT,
+            EvidenceSourceType.TOOL_RETRIEVED,
+            EvidenceSourceType.BENCHMARK_DATA,
+        } else EvidenceSourceType.REASONING_INFERENCE
+        data = item if isinstance(item, dict) else {
+            "reference": reference, "supporting_content": reference,
+        }
+        evidence_id = (data.get("evidence_id") if trusted else None) or _stable_evidence_id(result, data)
+        records.append(Evidence(
+            evidence_id=evidence_id,
+            source_type=source,
+            provenance_verified=trusted and source != EvidenceSourceType.REASONING_INFERENCE,
+            source_reference=(data.get("source_reference") or reference) if isinstance(item, dict)
+            else f"Specialist [{result.role}] analytical derivation",
+            supporting_content=data.get("supporting_content") or reference,
+            originating_agent=result.agent_id,
+            artifact_type=data.get("content_type"),
+            source_identifier=data.get("source_identifier"),
+            retrieval_timestamp=data.get("retrieval_timestamp"),
+            evidence_location=data.get("evidence_location"),
+            metadata={key: data[key] for key in ("source_id", "chunk_id", "chunk_index", "relevance_score")
+                      if key in data},
+        ))
+    return records
+
+
+def _build_interrupted_execution_answer(
+    notice: Optional[str],
+    task_results: List[TaskResult],
+    report: VerificationReport,
+    unresolved_questions: List[str],
+) -> str:
+    claim_groups = (
+        ("Accepted (evidence-supported, not a guarantee of truth)", report.accepted_claims),
+        ("Rejected", report.rejected_claims),
+        ("Needs revision", report.needs_revision_claims),
+        ("Unverifiable", report.unverifiable_claims),
+        ("Unreviewed", report.unreviewed_claims),
+    )
+    claim_sections = []
+    for label, claims in claim_groups:
+        claim_sections.append(
+            f"### {label}\n"
+            + ("\n".join(f"- [{claim.claim_id}] {claim.claim_text}" for claim in claims) or "- None.")
+        )
+    specialist_sections = [
+        f"### {result.role} ({result.subtask_id}) — UNVERIFIED\n"
+        + ((result.output or "No text deliverable.")[:2500])
+        for result in task_results
+        if str(result.status) == "COMPLETED" and not result.error
+    ]
+    support_rate = (
+        f"{report.support_rate:.1f}%"
+        if report.support_rate is not None
+        else "N/A (no claims reviewed)"
+    )
+    return (
+        "# Execution Stopped Safely\n\n"
+        f"{notice or 'Execution stopped before all configured stages completed.'}\n\n"
+        "Any completed verification decisions and pending claims are preserved. "
+        "Unreviewed claims have not been independently verified; this is a partial result, not a fully verified answer. "
+        "Support rate measures reviewed-claim evidence support, not factual accuracy.\n\n"
+        f"### Verification summary\n{report.summary_message or 'Verification status unavailable.'}\n"
+        f"- Extracted: {report.total_claims}; reviewed: {report.reviewed_claim_count}; "
+        f"accepted: {report.accepted_count}; rejected: {report.rejected_count}; "
+        f"needs revision: {report.needs_revision_count}; unverifiable: {report.unverifiable_count}; "
+        f"unreviewed: {report.unreviewed_count}; support rate: {support_rate}\n\n"
+        + "\n\n".join(claim_sections)
+        + "\n\n### Completed specialist contributions (unverified)\n"
+        + ("\n\n".join(specialist_sections) or "No specialist result completed.")
+        + "\n\n### Unresolved questions\n"
+        + ("\n".join(f"- {question}" for question in unresolved_questions) or "- None recorded.")
+    )
 
 
 def _emit_execution_event(
@@ -103,6 +256,18 @@ def _format_deliberation_context(report: Optional[DeliberationReport]) -> str:
         lines.append(
             f"- Message IDs: request={exchange.request_message_id}; response={exchange.response_message_id}"
         )
+        if exchange.challenge_content:
+            lines.append(f"- Peer objection (unverified): {exchange.challenge_content}")
+        if exchange.challenge_validation is not None:
+            lines.append(
+                f"- Objection assessment (not verification): {exchange.challenge_validation.decision}; "
+                f"reason: {exchange.challenge_validation.reason}; "
+                f"duplicate of: {exchange.challenge_validation.duplicate_of or 'none'}"
+            )
+        lines.extend(
+            f"- Assessment context omission: {omission}"
+            for omission in exchange.assessment_context_omissions
+        )
         if exchange.response_content:
             lines.append(f"- Response ({exchange.response_type}, unverified): {exchange.response_content}")
         for index, claim_text in enumerate(exchange.introduced_claims):
@@ -140,12 +305,94 @@ def _format_deliberation_context(report: Optional[DeliberationReport]) -> str:
     return "\n".join(lines)
 
 
+async def _apply_deliberation_claim_outcomes(
+    ledger: EvidenceLedger,
+    report: DeliberationReport,
+    temporary_claim_ids: Dict[str, str],
+) -> List[str]:
+    """Apply completed owner decisions before independent review; never infer verification."""
+    exchange_by_response_id = {
+        exchange.response_message_id: exchange
+        for exchange in report.exchanges if exchange.response_message_id
+    }
+    proposal_by_response_and_claim = {}
+    for discussion in report.discussion_outcomes:
+        for response_id in discussion.response_ids:
+            for proposal in discussion.proposed_claim_changes:
+                proposal_by_response_and_claim.setdefault(
+                    (response_id, proposal.original_claim_id), []
+                ).append(proposal)
+
+    diagnostics: List[str] = []
+    active_claim_ids: Dict[str, str] = {}
+    for message in report.transcript:
+        if message.response_outcome is None:
+            continue
+        exchange = exchange_by_response_id.get(message.message_id)
+        exchange_id = exchange.exchange_id if exchange else message.deliberation_id
+        for claim_reference in message.related_claim_ids:
+            original_claim_id = temporary_claim_ids.get(claim_reference, claim_reference)
+            claim_id = active_claim_ids.get(claim_reference, original_claim_id)
+            proposal_matches = proposal_by_response_and_claim.get(
+                (message.message_id, claim_reference), []
+            )
+            proposed_text = None
+            proposal = None
+            if message.response_outcome in (
+                DeliberationResponseOutcome.QUALIFIED,
+                DeliberationResponseOutcome.CORRECTED,
+            ):
+                if len(proposal_matches) != 1:
+                    diagnostics.append(
+                        f"Deliberation response {message.message_id} was not applied: "
+                        "a unique proposal for the claim was unavailable."
+                    )
+                    continue
+                proposal = proposal_matches[0]
+                original_claim = await ledger.get_claim(original_claim_id)
+                active_claim = await ledger.get_claim(claim_id)
+                proposal_source = " ".join(proposal.original_text.split()).casefold()
+                known_claim_texts = {
+                    " ".join(claim.claim_text.split()).casefold()
+                    for claim in (original_claim, active_claim)
+                    if claim is not None
+                }
+                if proposal_source not in known_claim_texts:
+                    diagnostics.append(
+                        f"Deliberation response {message.message_id} was not applied: "
+                        "the original claim snapshot no longer matches."
+                    )
+                    continue
+                proposed_text = proposal.proposed_text
+
+            try:
+                registered_id = await ledger.apply_deliberation_outcome(
+                    claim_id,
+                    outcome=message.response_outcome,
+                    response_id=message.message_id,
+                    exchange_id=exchange_id,
+                    response_text=message.content,
+                    proposed_text=proposed_text,
+                    evidence_references=message.related_evidence_ids,
+                )
+            except ValueError as exc:
+                diagnostics.append(
+                    f"Deliberation response {message.message_id} was not applied: {exc}"
+                )
+                continue
+            if proposal is not None:
+                proposal.revised_claim_id = registered_id
+                active_claim_ids[claim_reference] = registered_id
+    return diagnostics
+
+
 class MedhaResult(BaseSchema):
     """Complete, transparent outcome returned by the MEDHA multi-agent system."""
 
     execution_id: str
     task: str
     final_answer: str
+    synthesis_audit: Optional[Dict[str, Any]] = None
     provider: str = "unknown"
     model: Optional[str] = None
     request_count: int = 0
@@ -190,7 +437,7 @@ class MedhaOrchestrator:
     def __init__(
         self,
         llm_client: Optional[BaseLLMClient] = None,
-        max_concurrency: int = MAX_CONCURRENT_AGENTS,
+        max_concurrency: Optional[int] = None,
         max_repair_iterations: int = MAX_REPAIR_ITERATIONS,
         timeout_seconds: float = EXECUTION_TIMEOUT_SECONDS,
         storage_mode: Optional[str] = None,
@@ -198,22 +445,53 @@ class MedhaOrchestrator:
         planner_client: Optional[BaseLLMClient] = None,
         specialist_client: Optional[BaseLLMClient] = None,
         synthesizer_client: Optional[BaseLLMClient] = None,
+        max_specialists: Optional[int] = None,
     ):
         fallback_client = llm_client or specialist_client or synthesizer_client or planner_client
         if fallback_client is None:
             self.tracker = TokenTracker(name="medha_orchestrator")
-            fallback_client = create_llm_client(token_tracker=self.tracker)
+            stage_clients = create_stage_clients(
+                settings.LLM_PROVIDER,
+                token_tracker=self.tracker,
+            )
+            self.client = stage_clients.specialist_client
+            self.planner_client = stage_clients.planner_client
+            self.specialist_client = stage_clients.specialist_client
+            self.synthesizer_client = stage_clients.synthesizer_client
         else:
             self.tracker = fallback_client.get_token_tracker()
-        self.client = llm_client or fallback_client
-        self.planner_client = planner_client or fallback_client
-        self.specialist_client = specialist_client or fallback_client
-        self.synthesizer_client = synthesizer_client or fallback_client
-        self.max_concurrency = max_concurrency
-        self.max_repair_iterations = max_repair_iterations
-        self.timeout_seconds = timeout_seconds
+            self.client = llm_client or fallback_client
+            self.planner_client = planner_client or fallback_client
+            self.specialist_client = specialist_client or fallback_client
+            self.synthesizer_client = synthesizer_client or fallback_client
         self.execution_mode_profile = get_execution_mode_profile(
             execution_mode or settings.MEDHA_EXECUTION_MODE
+        )
+        max_concurrency = (
+            settings.MAX_CONCURRENT_AGENTS
+            if max_concurrency is None
+            else max_concurrency
+        )
+        self.max_concurrency = min(
+            max_concurrency,
+            self.execution_mode_profile.specialist_concurrency_cap,
+        )
+        if max_specialists is not None and (
+            max_specialists < 1
+            or max_specialists > self.execution_mode_profile.max_specialists
+        ):
+            raise ValueError(
+                "max_specialists must be within the selected execution mode limit."
+            )
+        self.max_specialists = (
+            max_specialists
+            if max_specialists is not None
+            else self.execution_mode_profile.max_specialists
+        )
+        self.max_repair_iterations = max_repair_iterations
+        self.timeout_seconds = min(
+            timeout_seconds,
+            self.execution_mode_profile.execution_timeout_seconds,
         )
         self.storage_mode = (storage_mode or current_storage_mode()).strip().lower()
         if self.storage_mode not in ("ephemeral", "persistent"):
@@ -237,7 +515,10 @@ class MedhaOrchestrator:
                 finally:
                     workspace.close()
         finally:
-            await manager.stop_watchdog()
+            await _await_shielded(
+                manager.stop_watchdog(),
+                propagate_cancellation=sys.exc_info()[0] is None,
+            )
 
     async def _build_retriever(
         self,
@@ -390,6 +671,44 @@ class MedhaOrchestrator:
             result.provider_call_records = tracker.get_provider_call_records(execution_id)
         if not result.provider_call_records_dropped:
             result.provider_call_records_dropped = tracker.get_provider_call_records_dropped()
+        calls = result.provider_call_records
+        if not calls:
+            return
+
+        providers = list(dict.fromkeys(call.provider for call in calls if call.provider))
+        if result.provider in ("", "unknown") and providers:
+            result.provider = (
+                "groq_gemini"
+                if set(providers) == {"groq", "gemini"}
+                else providers[0] if len(providers) == 1 else "+".join(providers)
+            )
+        models = list(dict.fromkeys(call.model for call in calls if call.model))
+        if result.model is None and models:
+            result.model = models[0] if len(models) == 1 else " + ".join(models)
+        if result.request_count == 0:
+            result.request_count = len(calls)
+        if result.retry_count == 0:
+            result.retry_count = sum(1 for call in calls if call.retry_number > 0)
+
+        reported_calls = [
+            call for call in calls
+            if call.token_usage_source == "provider_reported" and call.total_tokens is not None
+        ]
+        if result.token_usage is None and reported_calls:
+            result.input_tokens = (
+                sum(call.input_tokens for call in reported_calls)
+                if all(call.input_tokens is not None for call in reported_calls)
+                else None
+            )
+            result.output_tokens = (
+                sum(call.output_tokens for call in reported_calls)
+                if all(call.output_tokens is not None for call in reported_calls)
+                else None
+            )
+            result.token_usage = sum(call.total_tokens or 0 for call in reported_calls)
+            result.token_usage_source = (
+                "provider_reported" if len(reported_calls) == len(calls) else "partially_reported"
+            )
 
     @staticmethod
     def _apply_cleanup_result(result: MedhaResult, cleanup: Optional[CleanupResult]) -> None:
@@ -420,17 +739,18 @@ class MedhaOrchestrator:
     @staticmethod
     def _execution_failure_result(execution_id: str, task: str, error: Exception, storage_mode: str) -> MedhaResult:
         category = type(error).__name__
+        safe_message = user_safe_error_message(error)
         return MedhaResult(
             execution_id=execution_id,
             task=task,
             final_answer=(
                 "# Execution Failure Report\n\n"
                 "MEDHA could not start or complete this task. No execution result is being presented as verified.\n\n"
-                f"Failure category: {category}."
+                f"Failure category: {category}.\n\n{safe_message}"
             ),
             status="FAILED",
             execution_status_reasons=[f"execution_setup_failed:{category}"],
-            error=f"Execution setup failed ({category}).",
+            error=safe_message,
             storage_mode=storage_mode,
         )
 
@@ -470,6 +790,7 @@ class MedhaOrchestrator:
             "token_usage_source": "estimated",
         }
 
+    @budgeted_execution
     async def _run_single_pass_task(
         self,
         user_input: str,
@@ -614,16 +935,8 @@ class MedhaOrchestrator:
                     result = self._execution_failure_result(execution_id, user_input, error, mode)
                     if isinstance(error, (ValueError, LLMBudgetExceededError)):
                         safe_error = str(error)
-                    elif isinstance(error, LLMQuotaExhaustedError):
-                        safe_error = "The selected provider quota is exhausted."
-                    elif isinstance(error, LLMAuthError):
-                        safe_error = "The selected provider rejected authentication."
-                    elif isinstance(error, (LLMTimeoutError, TimeoutError, asyncio.TimeoutError)):
-                        safe_error = "The execution or provider request timed out."
-                    elif isinstance(error, LLMServerError):
-                        safe_error = "The provider remained unavailable after bounded retries."
                     else:
-                        safe_error = f"Generation failed ({type(error).__name__})."
+                        safe_error = user_safe_error_message(error)
                     result.error = safe_error
                     result.final_answer = f"# Generation Failure\n\n{safe_error}"
                     result.provider = provider
@@ -675,7 +988,7 @@ class MedhaOrchestrator:
                     execution_id,
                 )
                 diagnostics_emitted = True
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as cancellation:
             self._emit_diagnostics_callback(
                 diagnostics_callback,
                 None,
@@ -685,6 +998,15 @@ class MedhaOrchestrator:
                 diagnostic_phase="after_cleanup",
                 cleanup_result=workspace.cleanup_result if workspace else None,
             )
+            partial_result = getattr(cancellation, "partial_result", None)
+            if isinstance(partial_result, dict) and workspace is not None:
+                cleanup_result = workspace.cleanup_result
+                partial_result["cleanup_verified"] = bool(
+                    cleanup_result is not None and cleanup_result.verified
+                )
+                partial_result["cleanup_error"] = (
+                    cleanup_result.error if cleanup_result is not None else None
+                )
             _emit_execution_event(
                 event_callback,
                 execution_id,
@@ -726,6 +1048,7 @@ class MedhaOrchestrator:
         )
         return result
 
+    @budgeted_execution
     async def run_task(
         self,
         user_input: str,
@@ -737,7 +1060,7 @@ class MedhaOrchestrator:
         execution_id: Optional[str] = None,
         event_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> MedhaResult:
-        return await self._run_single_pass_task(
+        return await self._run_legacy_orchestrated_task(
             user_input=user_input,
             documents=documents,
             source_urls=source_urls,
@@ -765,21 +1088,13 @@ class MedhaOrchestrator:
         workspace: Optional[ExecutionWorkspace] = None
         diagnostics_emitted = False
         profile = self.execution_mode_profile
-        max_subtasks = (
-            min(self.max_concurrency, profile.max_specialists)
-            if profile.max_specialists is not None
-            else self.max_concurrency
-        )
+        max_subtasks = min(self.max_specialists, profile.max_specialists)
         execution_concurrency = (
             min(self.max_concurrency, profile.specialist_concurrency_cap)
             if profile.specialist_concurrency_cap is not None
             else self.max_concurrency
         )
-        repair_iterations = (
-            profile.repair_iterations
-            if profile.repair_iterations is not None
-            else self.max_repair_iterations
-        )
+        repair_iterations = min(profile.repair_iterations, self.max_repair_iterations)
         _emit_execution_event(event_callback, execution_id, ExecutionEventType.EXECUTION_STARTED)
         try:
             async with self._execution_workspace(execution_id, storage_mode=mode) as workspace:
@@ -875,6 +1190,7 @@ class MedhaOrchestrator:
         )
         return result
 
+    @budgeted_execution
     async def prepare_frozen_plan(
         self,
         user_input: str,
@@ -951,7 +1267,7 @@ class MedhaOrchestrator:
                         with self.tracker.operation("planning"):
                             plan = await planner.create_plan(
                                 task_description=user_input,
-                                max_subtasks=self.max_concurrency,
+                                max_subtasks=self.max_specialists,
                             )
                         preparation_accounting = accounting_scope.snapshot()
                     except asyncio.CancelledError:
@@ -983,6 +1299,7 @@ class MedhaOrchestrator:
             persist_plan_record("FAILED", error)
             raise
 
+    @budgeted_execution
     async def run_planned_task(
         self,
         user_input: str,
@@ -1035,6 +1352,7 @@ class MedhaOrchestrator:
         result.storage_mode = mode
         return result
 
+    @partial(budgeted_execution, reuse_existing=True)
     async def _run_task(
         self,
         user_input: str,
@@ -1050,7 +1368,14 @@ class MedhaOrchestrator:
     ) -> MedhaResult:
         """Execute the end-to-end evidence-driven multi-agent lifecycle for a given user task."""
         policy = policy or OrchestrationPolicy()
-        max_subtasks = self.max_concurrency if max_subtasks is None else max_subtasks
+        max_subtasks = (
+            min(
+                self.max_specialists,
+                self.execution_mode_profile.max_specialists,
+            )
+            if max_subtasks is None
+            else max_subtasks
+        )
         execution_concurrency = self.max_concurrency if execution_concurrency is None else execution_concurrency
         max_repair_iterations = (
             self.max_repair_iterations if max_repair_iterations is None else max_repair_iterations
@@ -1067,9 +1392,11 @@ class MedhaOrchestrator:
         review_feedbacks: List[ReviewFeedback] = []
         deterministic_check_results = []
         reviewer: Optional[AdversarialReviewer] = None
+        repair_engine: Optional[RepairEngine] = None
         repair_attempts: List[RepairAttempt] = []
         claim_extraction_errors: List[str] = []
         quota_interrupted_note: Optional[str] = None
+        provider_execution_stopped = False
         task_results: List[TaskResult] = []
         status_reasons: List[str] = []
         retrieval_diagnostics = list(retrieval_diagnostics or [])
@@ -1098,6 +1425,10 @@ class MedhaOrchestrator:
                     )
             else:
                 plan = frozen_plan.load_plan(user_input)
+            if len(plan.subtasks) > max_subtasks:
+                raise ValueError(
+                    "The execution plan exceeds the selected mode or backend specialist limit."
+                )
             _emit_execution_event(
                 event_callback,
                 execution_id,
@@ -1190,6 +1521,67 @@ class MedhaOrchestrator:
             else:
                 execution_status = "SUCCESS"
 
+            interruption_types = (
+                (
+                    "LLMQuotaExhaustedError",
+                    "specialist_execution_stopped_provider_quota",
+                    "The selected provider quota is exhausted; execution stopped safely.",
+                ),
+                (
+                    "LLMQuotaStateUnknownError",
+                    "specialist_execution_stopped_unknown_quota",
+                    "The provider quota state is unknown; execution stopped safely.",
+                ),
+                (
+                    "LLMBudgetExceededError",
+                    "specialist_execution_stopped_local_budget",
+                    "The MEDHA local execution budget is exhausted; execution stopped safely.",
+                ),
+                (
+                    "LLMCostPolicyError",
+                    "specialist_execution_stopped_cost_policy",
+                    "The zero-cost policy stopped further provider requests safely.",
+                ),
+                (
+                    "LLMRateLimitError",
+                    "specialist_execution_stopped_rate_limit",
+                    "The provider rate limit remained after bounded retries; execution stopped safely.",
+                ),
+                (
+                    "LLMAuthError",
+                    "specialist_execution_stopped_authentication",
+                    "The provider rejected authentication; execution stopped safely.",
+                ),
+                (
+                    "LLMTimeoutError",
+                    "specialist_execution_stopped_timeout",
+                    "A provider request timed out; execution stopped safely.",
+                ),
+                (
+                    "LLMNetworkError",
+                    "specialist_execution_stopped_network",
+                    "The provider could not be reached; execution stopped safely.",
+                ),
+                (
+                    "LLMServerError",
+                    "specialist_execution_stopped_unavailable",
+                    "The provider remained temporarily unavailable after bounded retries.",
+                ),
+            )
+            for task_result in failed_tasks:
+                task_error = task_result.error or ""
+                interruption = next(
+                    (item for item in interruption_types if item[0] in task_error),
+                    None,
+                )
+                if interruption is not None:
+                    _, reason, message = interruption
+                    if reason not in status_reasons:
+                        status_reasons.append(reason)
+                    if quota_interrupted_note is None:
+                        quota_interrupted_note = message
+                    provider_execution_stopped = True
+
             execution_notices = [quota_interrupted_note] if quota_interrupted_note else []
             if retrieval_diagnostics:
                 status_reasons.append("retrieval_incomplete")
@@ -1208,12 +1600,19 @@ class MedhaOrchestrator:
                 )
             partial_execution_notice = "\n".join(execution_notices) or None
 
+            for result in completed_tasks:
+                for evidence in _result_evidence(result):
+                    await ledger.register_evidence(evidence)
+
             workflow.transition_to(
                 WorkflowState.DELIBERATING,
                 details={
                     "completed_specialists": len(completed_tasks),
                     "failed_or_blocked_specialists": len(failed_tasks),
-                    "deliberation_enabled": policy.deliberation_enabled,
+                    "deliberation_enabled": (
+                        policy.deliberation_enabled
+                        and self.execution_mode_profile.contract.deliberation_enabled
+                    ),
                 },
             )
             usable_completed_tasks = [
@@ -1225,8 +1624,15 @@ class MedhaOrchestrator:
                 or result.unresolved_questions
                 or result.evidence_items
             ]
-            if not policy.deliberation_enabled:
+            contract = self.execution_mode_profile.contract
+            if not policy.deliberation_enabled or not contract.deliberation_enabled:
                 deliberation_report = None
+            elif provider_execution_stopped:
+                deliberation_report = DeliberationReport(
+                    execution_id=execution_id,
+                    diagnostics=[quota_interrupted_note or "Provider execution stopped safely."],
+                    termination_reason=DeliberationTerminationReason.PROVIDER_FAILURE,
+                )
             elif not completed_tasks:
                 deliberation_report = DeliberationReport(
                     execution_id=execution_id,
@@ -1249,6 +1655,13 @@ class MedhaOrchestrator:
                         message_bus=message_bus,
                         shared_context=shared_context,
                         token_tracker=self.tracker,
+                        max_rounds=contract.max_deliberation_rounds,
+                        max_exchanges_per_claim=contract.max_deliberation_exchanges_per_claim,
+                        max_messages=contract.max_deliberation_messages,
+                        max_messages_per_agent=contract.max_deliberation_messages_per_agent,
+                        timeout_seconds=contract.deliberation_timeout_seconds,
+                        contract=contract,
+                        evidence_ledger=ledger,
                     )
                     deliberation_report = await coordinator.run()
                     if deliberation_report.termination_reason == DeliberationTerminationReason.TASK_CANCELLED:
@@ -1258,7 +1671,8 @@ class MedhaOrchestrator:
                 except Exception as deliberation_error:
                     diagnostic = (
                         "Deliberation coordinator failed: "
-                        f"{type(deliberation_error).__name__}: {deliberation_error}"
+                        f"{type(deliberation_error).__name__}: "
+                        f"{user_safe_error_message(deliberation_error)}"
                     )
                     exec_record.record_error("deliberation", diagnostic)
                     deliberation_report = DeliberationReport(
@@ -1267,9 +1681,36 @@ class MedhaOrchestrator:
                         diagnostics=[diagnostic],
                         termination_reason=DeliberationTerminationReason.AGENT_FAILURE,
                     )
+                    if isinstance(deliberation_error, LLMError):
+                        provider_execution_stopped = True
+                        status_reasons.append("deliberation_interrupted_provider_error")
+                        quota_interrupted_note = (
+                            "Deliberation stopped safely: "
+                            f"{user_safe_error_message(deliberation_error)}"
+                        )
+                        execution_notices.insert(0, quota_interrupted_note)
+                        partial_execution_notice = "\n".join(execution_notices)
+                        execution_status = "PARTIAL_FAILURE" if completed_tasks else "FAILED"
 
             if deliberation_report is not None:
                 exec_record.metadata["deliberation_report"] = deliberation_report.model_dump(mode="json")
+                if deliberation_report.triggered and deliberation_report.termination_reason in {
+                    DeliberationTerminationReason.CALL_BUDGET_EXHAUSTED,
+                    DeliberationTerminationReason.PROVIDER_FAILURE,
+                    DeliberationTerminationReason.TIMEOUT,
+                }:
+                    provider_execution_stopped = True
+                    if deliberation_report.termination_reason == DeliberationTerminationReason.CALL_BUDGET_EXHAUSTED:
+                        status_reasons.append("deliberation_interrupted_local_budget")
+                        quota_interrupted_note = (
+                            "Deliberation stopped safely because MEDHA's local execution budget was exhausted."
+                        )
+                    elif deliberation_report.termination_reason == DeliberationTerminationReason.TIMEOUT:
+                        status_reasons.append("deliberation_interrupted_provider_timeout")
+                        quota_interrupted_note = "Deliberation stopped safely after a timeout."
+                    else:
+                        status_reasons.append("deliberation_interrupted_provider_failure")
+                        quota_interrupted_note = "Deliberation stopped safely after a provider failure."
                 if deliberation_report.termination_reason in {
                     DeliberationTerminationReason.AGENT_FAILURE,
                     DeliberationTerminationReason.CALL_BUDGET_EXHAUSTED,
@@ -1306,11 +1747,12 @@ class MedhaOrchestrator:
                 if str(result.status) != "COMPLETED" or result.error:
                     continue
 
-                if not result.claims and extraction_interruption is not None:
+                if not result.claims and (
+                    extraction_interruption is not None or provider_execution_stopped
+                ):
                     diagnostic = (
-                        f"Claim extraction skipped [subtask {result.subtask_id}, {result.role}]: "
-                        f"previous extraction interruption: {type(extraction_interruption).__name__}: "
-                        f"{extraction_interruption}"
+                        f"Claim extraction skipped [subtask {result.subtask_id}, {result.role}] "
+                        "because provider execution had stopped safely."
                     )
                     claim_extraction_errors.append(diagnostic)
                     exec_record.record_error("claim_extractor", diagnostic)
@@ -1325,7 +1767,7 @@ class MedhaOrchestrator:
                 if outcome.error is not None:
                     diagnostic = (
                         f"Claim extraction failure [subtask {result.subtask_id}, {result.role}]: "
-                        f"{type(outcome.error).__name__}: {outcome.error}"
+                        f"{type(outcome.error).__name__}: {user_safe_error_message(outcome.error)}"
                     )
                     claim_extraction_errors.append(diagnostic)
                     exec_record.record_error(
@@ -1333,7 +1775,15 @@ class MedhaOrchestrator:
                         diagnostic,
                         details=f"source={outcome.source}",
                     )
-                    if isinstance(outcome.error, (LLMQuotaExhaustedError, LLMBudgetExceededError)):
+                    if isinstance(
+                        outcome.error,
+                        (
+                            LLMQuotaExhaustedError,
+                            LLMQuotaStateUnknownError,
+                            LLMBudgetExceededError,
+                            LLMCostPolicyError,
+                        ),
+                    ):
                         extraction_interruption = outcome.error
 
                 registered_claim_ids = await ledger.register_claims_batch(extracted_claims)
@@ -1362,46 +1812,12 @@ class MedhaOrchestrator:
                             temporary_claim_reference(execution_id, result.subtask_id, claim_index)
                         ] = canonical_id
 
-                # Register specialist evidence items/references as model reasoning/inference provenance.
                 claim_ids = list(dict.fromkeys(registered_claim_ids))
-                for ev_item in getattr(result, "evidence_items", []):
-                    ref_text = ev_item.get("reference") if isinstance(ev_item, dict) else str(ev_item)
-                    if ref_text:
-                        try:
-                            evidence_source = EvidenceSourceType(
-                                ev_item.get("source_type", EvidenceSourceType.REASONING_INFERENCE)
-                            ) if isinstance(ev_item, dict) else EvidenceSourceType.REASONING_INFERENCE
-                        except ValueError:
-                            evidence_source = EvidenceSourceType.REASONING_INFERENCE
-                        ev = Evidence(
-                            evidence_id=(ev_item.get("evidence_id") if isinstance(ev_item, dict) else None) or generate_id("ev"),
-                            source_type=evidence_source,
-                            source_reference=(
-                                ev_item.get("source_reference") or ref_text
-                                if isinstance(ev_item, dict)
-                                else f"Specialist [{result.role}] analytical derivation"
-                            ),
-                            supporting_content=(
-                                ev_item.get("supporting_content") or ref_text
-                                if isinstance(ev_item, dict)
-                                else ref_text
-                            ),
-                            originating_agent=result.agent_id,
-                            associated_claim_ids=claim_ids,
-                            artifact_type=ev_item.get("content_type") if isinstance(ev_item, dict) else None,
-                            source_identifier=ev_item.get("source_identifier") if isinstance(ev_item, dict) else None,
-                            retrieval_timestamp=ev_item.get("retrieval_timestamp") if isinstance(ev_item, dict) else None,
-                            evidence_location=ev_item.get("evidence_location") if isinstance(ev_item, dict) else None,
-                            metadata=(
-                                {key: ev_item[key] for key in ("source_id", "chunk_id", "chunk_index", "relevance_score") if key in ev_item}
-                                if isinstance(ev_item, dict)
-                                else {}
-                            ),
-                        )
-                        await ledger.register_evidence(ev)
-                        for claim in extracted_claims:
-                            if ev.evidence_id not in claim.evidence_references:
-                                claim.evidence_references.append(ev.evidence_id)
+                for evidence in _result_evidence(result):
+                    await ledger.register_evidence(evidence, associated_claim_ids=claim_ids)
+                    for claim in extracted_claims:
+                        if evidence.evidence_id not in claim.evidence_references:
+                            claim.evidence_references.append(evidence.evidence_id)
 
             if deliberation_report is not None:
                 for exchange in deliberation_report.exchanges:
@@ -1444,7 +1860,8 @@ class MedhaOrchestrator:
                         diagnostic = (
                             f"Deliberation claim extraction failure [exchange {exchange.exchange_id}, "
                             f"response {exchange.response_message_id}]: "
-                            f"{type(response_outcome.error).__name__}: {response_outcome.error}"
+                            f"{type(response_outcome.error).__name__}: "
+                            f"{user_safe_error_message(response_outcome.error)}"
                         )
                         claim_extraction_errors.append(diagnostic)
                         exec_record.record_error(
@@ -1480,7 +1897,7 @@ class MedhaOrchestrator:
                         })
                         claim.unverified_evidence_references = list(exchange.evidence_references)
 
-                    response_registered_ids = await ledger.register_claims_batch(response_claims)
+                    response_registered_ids = await ledger.register_claim_proposals_batch(response_claims)
                     ledger_claims = await ledger.get_all_claims()
                     canonical_response_ids = {
                         source.get("introduced_claim_reference", ""): claim.claim_id
@@ -1489,6 +1906,11 @@ class MedhaOrchestrator:
                         if source.get("source_kind") == "DELIBERATION_RESPONSE"
                         and source.get("exchange_id") == exchange.exchange_id
                     }
+                    temporary_claim_ids.update({
+                        reference: claim_id
+                        for reference, claim_id in canonical_response_ids.items()
+                        if reference and claim_id
+                    })
                     exchange.introduced_claim_ids = [
                         canonical_response_ids.get(reference)
                         for reference in response_claim_references
@@ -1507,6 +1929,40 @@ class MedhaOrchestrator:
                         exec_record.record_error("claim_ledger", diagnostic)
 
             if deliberation_report is not None:
+                for message in deliberation_report.transcript:
+                    message.registered_claim_ids = list(dict.fromkeys(
+                        temporary_claim_ids[ref]
+                        for ref in message.related_claim_ids if ref in temporary_claim_ids
+                    ))
+                for outcome in deliberation_report.discussion_outcomes:
+                    outcome.registered_claim_ids = list(dict.fromkeys(
+                        temporary_claim_ids[ref] for ref in outcome.claim_ids if ref in temporary_claim_ids
+                    ))
+                    outcome.new_registered_claim_ids = list(dict.fromkeys(
+                        temporary_claim_ids[ref] for ref in outcome.new_claim_ids if ref in temporary_claim_ids
+                    ))
+                    for proposal in outcome.proposed_claim_changes:
+                        proposal.registered_claim_id = temporary_claim_ids.get(proposal.original_claim_id)
+                for trigger in deliberation_report.triggers:
+                    references = [trigger.claim_reference, *trigger.related_claim_references]
+                    trigger.related_claim_ids = list(dict.fromkeys(
+                        temporary_claim_ids[ref] for ref in references if ref in temporary_claim_ids
+                    ))
+                if deliberation_report.plan is not None:
+                    for discussion in deliberation_report.plan.discussions:
+                        discussion.claim_ids = list(dict.fromkeys(
+                            temporary_claim_ids[ref]
+                            for ref in discussion.claim_references if ref in temporary_claim_ids
+                        ))
+                    deliberation_report.plan.claim_ids = list(dict.fromkeys(
+                        claim_id for discussion in deliberation_report.plan.discussions
+                        for claim_id in discussion.claim_ids
+                    ))
+                for diagnostic in await _apply_deliberation_claim_outcomes(
+                    ledger, deliberation_report, temporary_claim_ids,
+                ):
+                    claim_extraction_errors.append(diagnostic)
+                    exec_record.record_error("deliberation_outcome", diagnostic)
                 exec_record.metadata["deliberation_report"] = deliberation_report.model_dump(mode="json")
 
             _emit_execution_event(
@@ -1524,16 +1980,12 @@ class MedhaOrchestrator:
                     execution_status = "PARTIAL_FAILURE"
 
             if extraction_interruption is not None:
+                provider_execution_stopped = True
                 if isinstance(extraction_interruption, LLMQuotaExhaustedError):
                     status_reasons.append("claim_extraction_interrupted_provider_quota")
-                    quota_interrupted_note = (
-                        f"Claim extraction interrupted after provider quota error: {extraction_interruption}"
-                    )
                 else:
                     status_reasons.append("claim_extraction_interrupted_local_budget")
-                    quota_interrupted_note = (
-                        f"Claim extraction interrupted by local application budget: {extraction_interruption}"
-                    )
+                quota_interrupted_note = user_safe_error_message(extraction_interruption)
                 execution_notices.insert(0, quota_interrupted_note)
                 partial_execution_notice = "\n".join(execution_notices)
                 for claim in await ledger.get_all_claims(status=ClaimStatus.PENDING):
@@ -1544,14 +1996,28 @@ class MedhaOrchestrator:
                     )
                 if completed_tasks:
                     execution_status = "PARTIAL_FAILURE"
+            elif provider_execution_stopped:
+                for claim in await ledger.get_all_claims(status=ClaimStatus.PENDING):
+                    await ledger.update_claim_status(
+                        claim_id=claim.claim_id,
+                        status=ClaimStatus.UNREVIEWED,
+                        reviewer_feedback=(
+                            quota_interrupted_note
+                            or "Verification was not attempted after a provider or budget interruption."
+                        ),
+                    )
+                execution_status = "PARTIAL_FAILURE" if completed_tasks else "FAILED"
             elif policy.verification_enabled:
-                # Stages 4 and 5: audit and repair, with quota protection.
                 try:
                     workflow.transition_to(WorkflowState.AUDITING_CLAIMS)
                     _emit_execution_event(event_callback, execution_id, ExecutionEventType.REVIEW_STARTED)
                     with self.tracker.operation("verification"):
                         reviewer_agent = agent_factory.create_reviewer()
-                        reviewer = AdversarialReviewer(reviewer_agent=reviewer_agent, llm_client=self.client)
+                        reviewer = AdversarialReviewer(
+                            reviewer_agent=reviewer_agent,
+                            llm_client=self.client,
+                            verification_strategy=self.execution_mode_profile.contract.verification_strategy,
+                        )
                         review_feedbacks = await reviewer.review_claims(
                             ledger=ledger,
                             task_context=user_input,
@@ -1564,34 +2030,37 @@ class MedhaOrchestrator:
                             details={"decisions": len(review_feedbacks)},
                         )
 
-                        workflow.transition_to(WorkflowState.REPAIRING_CLAIMS)
-                        _emit_execution_event(event_callback, execution_id, ExecutionEventType.REPAIR_STARTED)
-                        repair_engine = RepairEngine(
-                            max_repair_iterations=max_repair_iterations,
-                            llm_client=self.client,
-                        )
-                        repair_attempts = await repair_engine.execute_repair_loop(
-                            ledger=ledger,
-                            reviewer=reviewer,
-                            agent_factory=agent_factory,
-                            task_context=user_input,
-                        )
-                        _emit_execution_event(
-                            event_callback,
-                            execution_id,
-                            ExecutionEventType.REPAIR_COMPLETED,
-                            details={"attempts": len(repair_attempts)},
-                        )
-                except (LLMQuotaExhaustedError, LLMBudgetExceededError) as quota_err:
-                    status_reasons.append(
-                        "verification_interrupted_provider_quota"
-                        if isinstance(quota_err, LLMQuotaExhaustedError)
-                        else "verification_interrupted_local_budget"
-                    )
+                except LLMError as verification_error:
+                    provider_execution_stopped = True
+                    if reviewer is not None:
+                        review_feedbacks = list(reviewer.completed_feedbacks)
+                        deterministic_check_results = list(reviewer.deterministic_checks)
+                    if isinstance(verification_error, LLMQuotaExhaustedError):
+                        reason = "verification_interrupted_provider_quota"
+                    elif isinstance(verification_error, LLMQuotaStateUnknownError):
+                        reason = "verification_interrupted_provider_quota_state_unknown"
+                    elif isinstance(verification_error, (LLMBudgetExceededError, LLMCostPolicyError)):
+                        reason = "verification_interrupted_local_budget"
+                    elif isinstance(verification_error, LLMRateLimitError):
+                        reason = "verification_interrupted_provider_rate_limit"
+                    elif isinstance(verification_error, LLMAuthError):
+                        reason = "verification_interrupted_authentication"
+                    elif isinstance(
+                        verification_error,
+                        (LLMTimeoutError, LLMNetworkError, LLMServerError),
+                    ):
+                        reason = "verification_interrupted_provider_unavailable"
+                    else:
+                        reason = "verification_interrupted_review_failure"
+                    status_reasons.append(reason)
                     logger.warning(
-                        f"Verification pipeline stopped due to quota/budget exhaustion: {quota_err}"
+                        "Verification stopped safely (%s); preserving completed decisions and pending claims.",
+                        type(verification_error).__name__,
                     )
-                    quota_interrupted_note = f"Verification pipeline interrupted: {quota_err}"
+                    quota_interrupted_note = (
+                        f"Independent verification stopped safely: "
+                        f"{user_safe_error_message(verification_error)}"
+                    )
                     execution_notices.insert(0, quota_interrupted_note)
                     partial_execution_notice = "\n".join(execution_notices)
 
@@ -1599,14 +2068,105 @@ class MedhaOrchestrator:
                         await ledger.update_claim_status(
                             claim_id=claim.claim_id,
                             status=ClaimStatus.UNREVIEWED,
-                            reviewer_feedback="Audit interrupted before verification due to LLM quota or budget limit.",
+                            reviewer_feedback=quota_interrupted_note,
                         )
 
-                    if completed_tasks:
-                        execution_status = "PARTIAL_FAILURE"
+                    execution_status = "PARTIAL_FAILURE" if completed_tasks else "FAILED"
 
                 if reviewer is not None:
                     deterministic_check_results = list(reviewer.deterministic_checks)
+
+                contract = self.execution_mode_profile.contract
+                if deliberation_report is not None and contract.deliberation_enabled:
+                    registered_claims = await ledger.get_all_claims()
+                    registered_evidence = await ledger.get_all_evidence()
+                    planning_policy = DeliberationPolicy(
+                        max_rounds=contract.max_deliberation_rounds,
+                        max_exchanges_per_claim=contract.max_deliberation_exchanges_per_claim,
+                        max_messages_per_execution=contract.max_deliberation_messages,
+                        max_messages_per_agent=contract.max_deliberation_messages_per_agent,
+                    )
+                    reviewer_triggers = planning_policy.evaluate_triggers(
+                        execution_id, plan, completed_tasks, claims=registered_claims,
+                        evidence=registered_evidence, reviews=review_feedbacks,
+                    )
+                    reviewer_categories = {
+                        DeliberationTriggerType.EVIDENCE_INTERPRETATION_CONFLICT,
+                        DeliberationTriggerType.UNSUPPORTED_MATERIAL_CLAIM,
+                        DeliberationTriggerType.MATERIAL_UNCERTAINTY,
+                        DeliberationTriggerType.REVIEWER_DISAGREEMENT,
+                    }
+                    deliberation_report.reviewer_triggers = [
+                        trigger for trigger in reviewer_triggers
+                        if trigger.trigger_type in reviewer_categories
+                    ]
+                    budget = active_execution_budget()
+                    if budget is None:
+                        raise LLMCostPolicyError(
+                            "Deliberation planning requires a shared execution budget.",
+                            "execution_budget_missing",
+                        )
+                    remaining_requests, remaining_tokens = await budget.remaining()
+                    deliberation_report.reviewer_plan = planning_policy.build_plan(
+                        execution_id, plan, completed_tasks,
+                        deliberation_report.reviewer_triggers, contract,
+                        remaining_tokens=remaining_tokens, remaining_requests=remaining_requests,
+                        evidence=registered_evidence,
+                    )
+                    exec_record.metadata["deliberation_report"] = deliberation_report.model_dump(mode="json")
+                repair_limit = min(max_repair_iterations, contract.max_repair_attempts)
+                if not provider_execution_stopped and reviewer is not None and repair_limit > 0:
+                    repair_engine = RepairEngine(
+                        max_repair_iterations=repair_limit,
+                        max_repair_claims_per_iteration=contract.max_repair_claims_per_iteration,
+                        llm_client=self.specialist_client,
+                    )
+                    workflow.transition_to(WorkflowState.REPAIRING_CLAIMS)
+                    _emit_execution_event(event_callback, execution_id, ExecutionEventType.REPAIR_STARTED)
+                    try:
+                        with self.tracker.operation("repair"):
+                            await repair_engine.execute_repair_loop(
+                                ledger=ledger,
+                                reviewer=reviewer,
+                                agent_factory=agent_factory,
+                                task_context=user_input,
+                                deliberation_context=_format_deliberation_context(deliberation_report),
+                            )
+                    except LLMError as repair_error:
+                        provider_execution_stopped = True
+                        status_reasons.append("repair_interrupted_provider_or_budget")
+                        quota_interrupted_note = (
+                            "Targeted repair stopped safely: "
+                            f"{user_safe_error_message(repair_error)}"
+                        )
+                        execution_status = "PARTIAL_FAILURE" if completed_tasks else "FAILED"
+                    repair_attempts = list(repair_engine.attempts)
+                    review_feedbacks.extend(repair_engine.rereview_decisions)
+                    deterministic_check_results = list(reviewer.deterministic_checks)
+                    if any(item.outcome in {"FAILED", "REJECTED_OUTPUT"} for item in repair_attempts):
+                        status_reasons.append("repair_incomplete")
+                        if completed_tasks and execution_status == "SUCCESS":
+                            execution_status = "PARTIAL_FAILURE"
+                    unresolved_repair = any(
+                        claim.claim_id in repair_engine.eligible_claim_ids
+                        and claim.status != ClaimStatus.SUPPORTED
+                        for claim in await ledger.get_all_claims()
+                    )
+                    if unresolved_repair:
+                        status_reasons.append("repair_unresolved")
+                        if completed_tasks and execution_status == "SUCCESS":
+                            execution_status = "PARTIAL_FAILURE"
+                    if unresolved_repair or any(
+                        item.outcome in {"FAILED", "REJECTED_OUTPUT"} for item in repair_attempts
+                    ):
+                        execution_notices.append(
+                            "Targeted repair was incomplete; unresolved claims retain their review status."
+                        )
+                        partial_execution_notice = "\n".join(execution_notices)
+                    _emit_execution_event(
+                        event_callback, execution_id, ExecutionEventType.REPAIR_COMPLETED,
+                        details={"attempts": len(repair_attempts)},
+                    )
             else:
                 for claim in await ledger.get_all_claims(status=ClaimStatus.PENDING):
                     await ledger.update_claim_status(
@@ -1626,7 +2186,43 @@ class MedhaOrchestrator:
                 review_decisions=review_feedbacks,
                 repair_history=repair_attempts,
                 deterministic_checks=deterministic_check_results,
+                verification_strategy=(
+                    self.execution_mode_profile.contract.verification_strategy
+                    if policy.verification_enabled
+                    else None
+                ),
             )
+            if repair_engine is not None:
+                repair_calls = [
+                    record for record in self.tracker.get_provider_call_records(execution_id)
+                    if record.stage in {"repair", "repair_review"}
+                ]
+                token_values = [record.total_tokens for record in repair_calls]
+                records_complete = self.tracker.get_provider_call_records_dropped() == 0
+                tokens_known = records_complete and bool(token_values) and all(
+                    record.total_tokens is not None and record.token_usage_source == "provider_reported"
+                    for record in repair_calls
+                )
+                eligible_claims = [
+                    claim for claim in await ledger.get_all_claims()
+                    if claim.claim_id in repair_engine.eligible_claim_ids
+                ]
+                verification_report.repair_summary = RepairSummary(
+                    eligible_claims=len(repair_engine.eligible_claim_ids),
+                    attempts=len(repair_attempts),
+                    successful_corrections=sum(
+                        item.status == ClaimStatus.SUPPORTED
+                        for item in repair_attempts
+                    ),
+                    rejected_outputs=sum(item.outcome == "REJECTED_OUTPUT" for item in repair_attempts),
+                    needs_revision=len(verification_report.needs_revision_claims),
+                    unrepaired_claims=sum(
+                        claim.status != ClaimStatus.SUPPORTED for claim in eligible_claims
+                    ),
+                    provider_requests=len(repair_calls) if records_complete else None,
+                    reported_tokens=sum(value for value in token_values if value is not None) if tokens_known else None,
+                    token_usage_source="provider_reported" if tokens_known else "unavailable",
+                )
 
             # Collect unresolved questions from results and agents
             all_questions = []
@@ -1643,7 +2239,14 @@ class MedhaOrchestrator:
             all_questions = list(dict.fromkeys(all_questions))
 
             # Synthesize final answer truthfully based on execution status
-            if execution_status == "FAILED":
+            if provider_execution_stopped:
+                final_answer = _build_interrupted_execution_answer(
+                    quota_interrupted_note,
+                    task_results,
+                    verification_report,
+                    all_questions,
+                )
+            elif execution_status == "FAILED":
                 final_answer = (
                     "# Execution Failure Report\n\n"
                     "### Status: FAILED\n\n"
@@ -1663,17 +2266,83 @@ class MedhaOrchestrator:
             else:
                 synthesizer = agent_factory.create_synthesizer()
                 _emit_execution_event(event_callback, execution_id, ExecutionEventType.SYNTHESIS_STARTED)
-                with self.tracker.operation("synthesis"):
-                    final_answer = await synthesizer.synthesize(
-                        task_description=user_input,
-                        specialist_results=[r.model_dump() for r in task_results],
-                        verification_report=verification_report,
-                        unresolved_questions=all_questions,
-                        partial_execution_notice=partial_execution_notice,
-                        deliberation_report=deliberation_report,
-                        review_performed=policy.verification_enabled,
+                try:
+                    with self.tracker.operation("synthesis"):
+                        final_answer = await synthesizer.synthesize(
+                            task_description=user_input,
+                            specialist_results=[r.model_dump() for r in task_results],
+                            verification_report=verification_report,
+                            unresolved_questions=all_questions,
+                            partial_execution_notice=partial_execution_notice,
+                            deliberation_report=deliberation_report,
+                            review_performed=policy.verification_enabled,
+                        )
+                    synthesis_error = synthesizer.last_error
+                    if synthesis_error is not None:
+                        provider_execution_stopped = True
+                        if isinstance(synthesis_error, LLMQuotaExhaustedError):
+                            reason = "synthesis_interrupted_provider_quota"
+                        elif isinstance(synthesis_error, LLMQuotaStateUnknownError):
+                            reason = "synthesis_interrupted_provider_quota_state_unknown"
+                        elif isinstance(synthesis_error, (LLMBudgetExceededError, LLMCostPolicyError)):
+                            reason = "synthesis_interrupted_local_budget"
+                        elif isinstance(synthesis_error, LLMRateLimitError):
+                            reason = "synthesis_interrupted_provider_rate_limit"
+                        elif isinstance(synthesis_error, LLMAuthError):
+                            reason = "synthesis_interrupted_authentication"
+                        elif isinstance(synthesis_error, LLMTimeoutError):
+                            reason = "synthesis_interrupted_provider_timeout"
+                        elif isinstance(synthesis_error, (LLMNetworkError, LLMServerError)):
+                            reason = "synthesis_interrupted_provider_unavailable"
+                        elif isinstance(synthesis_error, LLMError):
+                            reason = "synthesis_interrupted_provider_error"
+                        else:
+                            reason = "synthesis_interrupted_local_error"
+                        status_reasons.append(reason)
+                        quota_interrupted_note = (
+                            "Final synthesis stopped safely: "
+                            f"{user_safe_error_message(synthesis_error)}"
+                        )
+                        execution_status = "PARTIAL_FAILURE"
+                except (
+                    LLMQuotaExhaustedError,
+                    LLMQuotaStateUnknownError,
+                    LLMBudgetExceededError,
+                    LLMCostPolicyError,
+                ) as synthesis_error:
+                    status_reasons.append(
+                        "synthesis_interrupted_provider_quota"
+                        if isinstance(synthesis_error, (LLMQuotaExhaustedError, LLMQuotaStateUnknownError))
+                        else "synthesis_interrupted_local_budget"
+                    )
+                    quota_interrupted_note = user_safe_error_message(synthesis_error)
+                    execution_status = "PARTIAL_FAILURE"
+                    for claim in await ledger.get_all_claims(status=ClaimStatus.PENDING):
+                        await ledger.update_claim_status(
+                            claim_id=claim.claim_id,
+                            status=ClaimStatus.UNREVIEWED,
+                            reviewer_feedback=quota_interrupted_note,
+                        )
+                    completed_summaries = [
+                        f"- **{item.role}**: {item.output or 'Completed without a text summary.'}"
+                        for item in completed_tasks
+                    ]
+                    final_answer = (
+                        "# Partial execution\n\n"
+                        f"{quota_interrupted_note}\n\n"
+                        "Completed specialist results are preserved below; claims not reviewed remain unreviewed.\n\n"
+                        + ("\n".join(completed_summaries) if completed_summaries else "No specialist result completed.")
                     )
                 _emit_execution_event(event_callback, execution_id, ExecutionEventType.SYNTHESIS_COMPLETED)
+
+            final_answer, synthesis_audit = SynthesizerAgent.enforce_verification(
+                final_answer, verification_report, [r.model_dump() for r in task_results],
+                stopped=provider_execution_stopped,
+                failed=execution_status == "FAILED",
+                partial=execution_status == "PARTIAL_FAILURE",
+                stop_reason=quota_interrupted_note or partial_execution_notice,
+                unresolved_questions=all_questions,
+            )
 
             if execution_status == "FAILED":
                 workflow.fail("Execution produced no successful specialist deliverables.")
@@ -1707,7 +2376,12 @@ class MedhaOrchestrator:
 
             # Finalize execution record and save structured log
             exec_record.metadata["final_answer"] = final_answer
+            exec_record.metadata["synthesis_audit"] = synthesis_audit
             exec_record.metadata["execution_status_reasons"] = list(dict.fromkeys(status_reasons))
+            exec_record.metadata["claims"] = [
+                claim.model_dump(mode="json") for claim in await ledger.get_all_claims()
+            ]
+            exec_record.metadata["verification_report"] = verification_report.model_dump(mode="json")
             if plan is not None:
                 exec_record.metadata["task_plan"] = plan.model_dump(mode="json")
             exec_record.finish(status=execution_status)
@@ -1724,6 +2398,7 @@ class MedhaOrchestrator:
                 execution_id=execution_id,
                 task=user_input,
                 final_answer=final_answer,
+                synthesis_audit=synthesis_audit,
                 plan_artifact=plan_artifact,
                 task_plan=plan,
                 message_history=(
@@ -1752,9 +2427,80 @@ class MedhaOrchestrator:
                 provider_call_records_dropped=self.tracker.get_provider_call_records_dropped(),
             )
 
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as cancellation:
             cancellation_message = "MEDHA execution was cancelled."
             workflow.cancel(cancellation_message)
+            partial_results = getattr(cancellation, "partial_results", None)
+            if isinstance(partial_results, list):
+                task_results = partial_results
+                if plan is not None:
+                    task_results_by_subtask = {
+                        result.subtask_id: result for result in task_results
+                    }
+                    for subtask in plan.subtasks:
+                        task_result = task_results_by_subtask.get(subtask.id)
+                        if task_result is not None:
+                            subtask.status = task_result.status
+            for task_result in task_results:
+                exec_record.log_agent_activity(
+                    agent_id=task_result.agent_id,
+                    role=task_result.role,
+                    task_id=task_result.subtask_id,
+                    status=getattr(task_result.status, "value", str(task_result.status)),
+                    duration_seconds=task_result.duration_seconds,
+                    error=task_result.error,
+                )
+            if repair_engine is not None:
+                repair_attempts = list(repair_engine.attempts)
+                review_feedbacks.extend(repair_engine.rereview_decisions)
+            elif reviewer is not None:
+                review_feedbacks = list(reviewer.completed_feedbacks)
+            if reviewer is not None:
+                deterministic_check_results = list(reviewer.deterministic_checks)
+            pending_claims = await _await_shielded(
+                ledger.get_all_claims(status=ClaimStatus.PENDING),
+                propagate_cancellation=False,
+            )
+            for claim in pending_claims:
+                await _await_shielded(
+                    ledger.update_claim_status(
+                        claim_id=claim.claim_id,
+                        status=ClaimStatus.UNREVIEWED,
+                        reviewer_feedback=cancellation_message,
+                    ),
+                    propagate_cancellation=False,
+                )
+            cancellation_report = await _await_shielded(
+                ledger.generate_report(
+                    review_decisions=review_feedbacks,
+                    repair_history=repair_attempts,
+                    deterministic_checks=deterministic_check_results,
+                    verification_strategy=(
+                        self.execution_mode_profile.contract.verification_strategy
+                        if policy.verification_enabled
+                        else None
+                    ),
+                ),
+                propagate_cancellation=False,
+            )
+            exec_record.metadata["verification_report"] = cancellation_report.model_dump(mode="json")
+            exec_record.metadata["claims"] = [
+                claim.model_dump(mode="json")
+                for claim in await _await_shielded(
+                    ledger.get_all_claims(),
+                    propagate_cancellation=False,
+                )
+            ]
+            exec_record.metadata["task_results"] = [
+                result.model_dump(mode="json") for result in task_results
+            ]
+            if plan is not None:
+                exec_record.metadata["task_plan"] = plan.model_dump(mode="json")
+            if message_bus is not None:
+                exec_record.metadata["message_history"] = [
+                    message.model_dump(mode="json")
+                    for message in message_bus.get_history(task_id=execution_id)
+                ]
             exec_record.record_error(component="orchestrator", message=cancellation_message)
             provider_call_records = self.tracker.get_provider_call_records(execution_id)
             exec_record.metadata["provider_calls"] = [
@@ -1766,18 +2512,114 @@ class MedhaOrchestrator:
             exec_record.metadata["provider_call_records_dropped"] = (
                 self.tracker.get_provider_call_records_dropped()
             )
+            exec_record.metadata["execution_status_reasons"] = ["execution_cancelled"]
+            exec_record.metadata["execution_mode"] = self.execution_mode_profile.mode.value
+            exec_record.metadata["workflow_state"] = workflow.current_state.value
+            exec_record.metadata["final_answer"] = (
+                "Execution was cancelled. Completed specialist outputs are retained as partial results; "
+                "they were not synthesized or independently reviewed."
+            )
             if deliberation_report is not None:
                 exec_record.metadata["deliberation_report"] = deliberation_report.model_dump(mode="json")
-            exec_record.metadata["execution_status_reasons"] = ["execution_cancelled"]
-            exec_record.finish(status="CANCELLED")
+            if exec_record.end_time is None:
+                exec_record.finish(status="CANCELLED")
             exec_record.save()
+            partial_result = {
+                "execution_id": execution_id,
+                "task": user_input,
+                "status": "CANCELLED",
+                "final_answer": (
+                    "Execution was cancelled. Completed specialist outputs are retained as partial results; "
+                    "they were not synthesized or independently reviewed."
+                ),
+                "provider": getattr(self.specialist_client, "provider_name", "unknown"),
+                "model": getattr(self.specialist_client, "default_model", None),
+                "execution_mode": self.execution_mode_profile.mode.value,
+                "task_plan": plan.model_dump(mode="json") if plan is not None else None,
+                "task_results": [
+                    result.model_dump(mode="json") for result in task_results
+                ],
+                "message_history": (
+                    [
+                        message.model_dump(mode="json")
+                        for message in message_bus.get_history(task_id=execution_id)
+                    ]
+                    if message_bus is not None else []
+                ),
+                "claims": [
+                    claim.model_dump(mode="json")
+                    for claim in await _await_shielded(
+                        ledger.get_all_claims(),
+                        propagate_cancellation=False,
+                    )
+                ],
+                "evidence": [
+                    evidence.model_dump(mode="json")
+                    for evidence in await _await_shielded(
+                        ledger.get_all_evidence(),
+                        propagate_cancellation=False,
+                    )
+                ],
+                "review_decisions": [item.model_dump(mode="json") for item in review_feedbacks],
+                "repair_history": [item.model_dump(mode="json") for item in repair_attempts],
+                "verification_report": cancellation_report.model_dump(mode="json"),
+                "workflow_stages": [
+                    record.model_dump(mode="json") for record in workflow.stage_history
+                ],
+                "workflow_state": workflow.current_state.value,
+                "provider_call_records": [
+                    call.model_dump(mode="json") for call in provider_call_records
+                ],
+                "request_count": len(provider_call_records),
+                "retry_count": sum(1 for call in provider_call_records if call.retry_number > 0),
+                "execution_status_reasons": ["execution_cancelled"],
+                "error": cancellation_message,
+            }
+            cancellation.partial_result = partial_result
             raise
 
         except Exception as e:
             total_duration = round(time.perf_counter() - start_perf, 3)
-            logger.error(f"MEDHA Execution [{execution_id}] encountered fatal error: {e}", exc_info=True)
-            workflow.fail(str(e))
-            exec_record.record_error(component="orchestrator", message=str(e))
+            safe_message = user_safe_error_message(e)
+            logger.error(
+                "MEDHA Execution [%s] stopped (%s).",
+                execution_id,
+                type(e).__name__,
+            )
+            if not workflow.is_terminal:
+                workflow.fail(type(e).__name__)
+            if repair_engine is not None:
+                repair_attempts = list(repair_engine.attempts)
+                review_feedbacks.extend(repair_engine.rereview_decisions)
+            exec_record.record_error(
+                component="orchestrator",
+                message=f"{type(e).__name__}: {safe_message}",
+            )
+            for claim in await ledger.get_all_claims(status=ClaimStatus.PENDING):
+                await ledger.update_claim_status(
+                    claim_id=claim.claim_id,
+                    status=ClaimStatus.UNREVIEWED,
+                    reviewer_feedback=safe_message,
+                )
+            all_claims_list = [
+                claim.model_dump(mode="json") for claim in await ledger.get_all_claims()
+            ]
+            all_evidence_list = [
+                evidence.model_dump(mode="json") for evidence in await ledger.get_all_evidence()
+            ]
+            failure_report = await ledger.generate_report(
+                review_decisions=review_feedbacks,
+                repair_history=repair_attempts,
+                deterministic_checks=deterministic_check_results,
+                verification_strategy=(
+                    self.execution_mode_profile.contract.verification_strategy
+                    if policy.verification_enabled
+                    else None
+                ),
+            )
+            v_report = failure_report.model_dump(mode="json")
+            exec_record.metadata["claims"] = all_claims_list
+            exec_record.metadata["verification_report"] = v_report
             provider_call_records = self.tracker.get_provider_call_records(execution_id)
             exec_record.metadata["provider_calls"] = [
                 call.model_dump(mode="json") for call in provider_call_records
@@ -1788,20 +2630,20 @@ class MedhaOrchestrator:
             exec_record.metadata["provider_call_records_dropped"] = (
                 self.tracker.get_provider_call_records_dropped()
             )
-            exec_record.finish(status="FAILED")
+            if exec_record.end_time is None:
+                exec_record.finish(status="FAILED")
             exec_record.metadata["execution_status_reasons"] = [
                 f"execution_error:{type(e).__name__}"
             ]
             exec_record.save()
 
-            all_claims_list = [c.model_dump() for c in await ledger.get_all_claims()]
-            all_evidence_list = [e.model_dump() for e in await ledger.get_all_evidence()]
-            v_report = (await ledger.generate_report()).model_dump()
-
             return MedhaResult(
                 execution_id=execution_id,
                 task=user_input,
-                final_answer=f"# Execution Error\n\nMEDHA encountered an error during task processing: {e}",
+                final_answer=(
+                    "# Execution Stopped Safely\n\n"
+                    f"{safe_message}"
+                ),
                 plan_artifact=plan_artifact,
                 task_plan=plan,
                 message_history=(
@@ -1820,7 +2662,7 @@ class MedhaOrchestrator:
                 evidence=all_evidence_list,
                 verification_report=v_report,
                 workflow_stages=workflow.get_summary(),
-                error=str(e),
+                error=safe_message,
                 execution_status_reasons=[f"execution_error:{type(e).__name__}"],
                 provider_call_records_dropped=self.tracker.get_provider_call_records_dropped(),
             )

@@ -1,3 +1,4 @@
+import asyncio
 import json
 from unittest.mock import AsyncMock, MagicMock
 import pytest
@@ -58,7 +59,67 @@ async def test_run_medha_task_impl():
     assert summary["final_answer"] == "Final synthesized response for MCP"
     assert summary["request_count"] == 0
     assert summary["token_usage_source"] == "unavailable"
-    assert "verification_report" not in summary
+    assert summary["verification_report"]["total_claims"] == 1
+    assert summary["task_results"][0]["subtask_id"] == "T1"
+    assert summary["claims"][0]["claim_id"] == "c1"
+    assert summary["evidence"][0]["evidence_id"] == "e1"
+    assert summary["verification"]["status"] == "COMPLETED"
+
+
+@pytest.mark.asyncio
+async def test_foreground_mcp_cancellation_returns_sanitized_partial_results():
+    cancellation = asyncio.CancelledError()
+    cancellation.partial_result = {
+        "execution_id": "exec_mcp_cancelled",
+        "task": "Interrupted task",
+        "status": "CANCELLED",
+        "final_answer": "Partial results are retained.",
+        "task_results": [
+            {"subtask_id": "T1", "status": "COMPLETED", "output": "Completed specialist output"},
+            {"subtask_id": "T2", "status": "CANCELLED", "output": ""},
+        ],
+        "claims": [{"claim_id": "c1", "status": "UNREVIEWED"}],
+        "verification_report": {},
+        "error": "Authorization: Bearer synthetic-secret",
+    }
+    orchestrator = MagicMock()
+    orchestrator.run_task = AsyncMock(side_effect=cancellation)
+
+    response = await run_medha_task_impl("Interrupted task", orchestrator=orchestrator)
+
+    assert response["status"] == "CANCELLED"
+    assert response["task_results"][0]["output"] == "Completed specialist output"
+    assert response["claims"][0]["status"] == "UNREVIEWED"
+    assert response["verification"]["status"] == "INTERRUPTED"
+    assert "synthetic-secret" not in json.dumps(response)
+
+
+@pytest.mark.asyncio
+async def test_foreground_mcp_cancellation_without_partial_result_is_explicit():
+    orchestrator = MagicMock()
+    orchestrator.run_task = AsyncMock(side_effect=asyncio.CancelledError())
+
+    response = await run_medha_task_impl("Interrupted before planning", orchestrator=orchestrator)
+
+    assert response["status"] == "CANCELLED"
+    assert response["verification"]["status"] == "INTERRUPTED"
+    assert "before partial results" in response["final_answer"]
+
+
+@pytest.mark.asyncio
+async def test_mcp_redacts_sensitive_text_in_synthesis_audit():
+    result = _create_sample_medha_result("exec_audit_redaction")
+    result.storage_mode = "ephemeral"
+    result.synthesis_audit = {
+        "original_synthesis_unverified": "Bearer synthetic.fixture.value",
+        "findings": [{"text": "Raw synthesis text.", "classification": "unmapped"}],
+    }
+    orchestrator = MagicMock()
+    orchestrator.run_task = AsyncMock(return_value=result)
+    summary = await run_medha_task_impl("Synthetic task", orchestrator=orchestrator)
+    assert "original_synthesis_unverified" not in summary["synthesis_audit"]
+    assert summary["synthesis_audit"]["findings"] == [{"classification": "unmapped"}]
+    assert result.synthesis_audit["original_synthesis_unverified"] == "Bearer synthetic.fixture.value"
 
 
 @pytest.mark.asyncio
@@ -97,7 +158,8 @@ async def test_get_execution_status_and_verification_unavailable():
 
     report_data = await get_verification_report_impl("exec_query_test")
     assert report_data["execution_id"] == "exec_query_test"
-    assert report_data["available"] is False
+    assert report_data["available"] is True
+    assert report_data["status"] == "COMPLETED"
 
 
 @pytest.mark.asyncio
@@ -115,6 +177,7 @@ async def test_run_baseline_impl():
 
     res = await run_baseline_impl("Test baseline", baseline_runner=mock_baseline)
     assert res["answer"] == "Direct answer from single agent"
+    assert res["verification_status"] == "NOT_PERFORMED"
 
 
 @pytest.mark.asyncio
@@ -130,7 +193,8 @@ async def test_mcp_tool_functions_return_valid_json():
     report_json = await get_verification_report("exec_mcp_wrapper")
     report_dict = json.loads(report_json)
     assert report_dict["execution_id"] == "exec_mcp_wrapper"
-    assert report_dict["available"] is False
+    assert report_dict["available"] is True
+    assert report_dict["status"] == "COMPLETED"
 
     # Missing ID returns error in JSON
     missing_json = await get_execution_status("non_existent_id_404")

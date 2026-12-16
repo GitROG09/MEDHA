@@ -1,3 +1,4 @@
+import hashlib
 import re
 from collections import Counter
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -9,21 +10,24 @@ from config.settings import (
     MAX_EXCHANGES_PER_CLAIM,
 )
 from models.deliberation_models import (
+    DeliberationDiscussion,
+    DeliberationPlan,
+    DeliberationPriority,
     DeliberationReport,
     DeliberationTerminationReason,
     DeliberationTrigger,
     DeliberationTriggerType,
 )
+from models.execution_policy import ExecutionModeContract
 from models.schemas import ClaimKind, TaskStatus
 from models.task_models import TaskPlan, TaskResult
-from models.verification_models import Claim
+from models.verification_models import Claim, Evidence, ReviewFeedback
 from utils.logger import get_logger
 from verification.claim_extractor import classify_claim_kind
 
 logger = get_logger("deliberation_policy")
 
 _TOKEN_PATTERN = re.compile(r"[a-z0-9]+(?:\.[a-z0-9]+)?", re.IGNORECASE)
-_NUMBER_PATTERN = re.compile(r"\b\d+(?:\.\d+)?\s*(?:ms|s|sec|seconds|%|qps|tps|gbps)?\b", re.IGNORECASE)
 _NEGATION_TERMS = {"not", "no", "never", "without", "cannot", "can't", "isn't", "doesn't", "fails"}
 _STOP_WORDS = {
     "a", "an", "and", "are", "be", "by", "for", "from", "in", "is", "of", "on",
@@ -70,6 +74,8 @@ class DeliberationPolicy:
         task_results: Sequence[TaskResult],
         *,
         claims: Optional[Sequence[Claim]] = None,
+        evidence: Optional[Sequence[Evidence]] = None,
+        reviews: Optional[Sequence[ReviewFeedback]] = None,
         round_number: int = 1,
         existing_triggers: Optional[Sequence[DeliberationTrigger]] = None,
         current_message_count: int = 0,
@@ -81,22 +87,25 @@ class DeliberationPolicy:
             plan,
             task_results,
             claims=claims,
+            evidence=evidence,
+            reviews=reviews,
             round_number=round_number,
             existing_triggers=existing_triggers,
             current_message_count=current_message_count,
             exchanges_by_claim=exchanges_by_claim,
         )
+        warranted = [trigger for trigger in triggers if trigger.deliberation_warranted]
         termination = (
             DeliberationTerminationReason.NO_RELEVANT_TRIGGER
-            if not triggers
+            if not warranted
             else None
         )
         return DeliberationReport(
             execution_id=execution_id,
-            triggered=bool(triggers),
+            triggered=bool(warranted),
             triggers=triggers,
             termination_reason=termination,
-            total_messages=current_message_count + len(triggers),
+            total_messages=current_message_count + len(warranted),
         )
 
     def evaluate_triggers(
@@ -106,6 +115,8 @@ class DeliberationPolicy:
         task_results: Sequence[TaskResult],
         *,
         claims: Optional[Sequence[Claim]] = None,
+        evidence: Optional[Sequence[Evidence]] = None,
+        reviews: Optional[Sequence[ReviewFeedback]] = None,
         round_number: int = 1,
         existing_triggers: Optional[Sequence[DeliberationTrigger]] = None,
         current_message_count: int = 0,
@@ -138,6 +149,9 @@ class DeliberationPolicy:
             claim_reference: Optional[str],
             reason: str,
             claim_text: Optional[str] = None,
+            related_reference: Optional[str] = None,
+            evidence_ids: Optional[List[str]] = None,
+            priority: DeliberationPriority = DeliberationPriority.MEDIUM,
         ) -> None:
             if len(triggers) + current_message_count >= self.max_messages_per_execution:
                 return
@@ -187,6 +201,11 @@ class DeliberationPolicy:
                 target_rationale = f"Target selected by relevant scope overlap ({overlap} shared terms)."
             triggers.append(
                 DeliberationTrigger(
+                    trigger_id="trigger_" + hashlib.sha256(
+                        "\0".join((execution_id, trigger_type.value, claim_reference or "",
+                                   source.agent_id, target.agent_id,
+                                   self._normalize_exact_text(claim_text or reason))).encode("utf-8")
+                    ).hexdigest()[:24],
                     execution_id=execution_id,
                     trigger_type=trigger_type,
                     claim_reference=claim_reference,
@@ -195,6 +214,15 @@ class DeliberationPolicy:
                     source_subtask_id=source.subtask_id,
                     target_subtask_id=target.subtask_id,
                     source_references=self._source_reference_identifiers(source, target),
+                    related_claim_references=[related_reference] if related_reference else [],
+                    related_claim_ids=[
+                        reference for reference in (claim_reference, related_reference)
+                        if reference and not reference.startswith("claim:")
+                    ],
+                    related_evidence_ids=list(dict.fromkeys(evidence_ids or [])),
+                    relevant_agent_ids=list(dict.fromkeys([source.agent_id, target.agent_id])),
+                    deliberation_warranted=source.agent_id != target.agent_id,
+                    priority=priority,
                     reason=reason,
                     target_selection_rationale=target_rationale,
                     related_claim_text=claim_text,
@@ -221,6 +249,74 @@ class DeliberationPolicy:
                     left["reference"],
                     "Related claims have conflicting numeric or polarity assertions.",
                     left["text"],
+                    related_reference=right["reference"],
+                    priority=DeliberationPriority.HIGH,
+                )
+                left_task = subtask_by_id.get(left["result"].subtask_id)
+                right_task = subtask_by_id.get(right["result"].subtask_id)
+                if ((left_task and right["result"].subtask_id in left_task.dependencies)
+                        or (right_task and left["result"].subtask_id in right_task.dependencies)):
+                    add_trigger(
+                        DeliberationTriggerType.DEPENDENCY_INCONSISTENCY,
+                        left["result"], right["result"], left["reference"],
+                        "A dependent finding conflicts with its upstream specialist's claim.",
+                        left["text"], related_reference=right["reference"],
+                        priority=DeliberationPriority.HIGH,
+                    )
+
+        evidence_by_id = {item.evidence_id: item for item in (evidence or [])}
+        claims_by_id = {claim.claim_id: claim for claim in (claims or [])}
+        results_by_agent = {result.agent_id: result for result in completed}
+        for left_index, left in enumerate(claims or []):
+            for right in (claims or [])[left_index + 1:]:
+                left_evidence = [evidence_by_id[ref] for ref in left.evidence_references if ref in evidence_by_id]
+                right_evidence = [evidence_by_id[ref] for ref in right.evidence_references if ref in evidence_by_id]
+                shared = set(left.evidence_references) & set(right.evidence_references) & evidence_by_id.keys()
+                for left_item in left_evidence:
+                    for right_item in right_evidence:
+                        chunk_id = left_item.metadata.get("chunk_id")
+                        if (left_item.is_external and right_item.is_external and chunk_id
+                                and chunk_id == right_item.metadata.get("chunk_id")
+                                and left_item.metadata.get("source_id")
+                                and left_item.metadata.get("source_id") == right_item.metadata.get("source_id")
+                                and left_item.supporting_content == right_item.supporting_content):
+                            shared.update((left_item.evidence_id, right_item.evidence_id))
+                source = results_by_agent.get(left.originating_agent)
+                target = results_by_agent.get(right.originating_agent)
+                if (shared and source and target and source.agent_id != target.agent_id
+                        and self._contradictory(left.claim_text, right.claim_text)):
+                    add_trigger(
+                        DeliberationTriggerType.EVIDENCE_INTERPRETATION_CONFLICT,
+                        source, target, left.claim_id,
+                        "Claims give conflicting interpretations of the same registered evidence.",
+                        left.claim_text, related_reference=right.claim_id,
+                        evidence_ids=sorted(shared), priority=DeliberationPriority.HIGH,
+                    )
+
+        for review in reviews or []:
+            claim = claims_by_id.get(review.claim_id)
+            source = results_by_agent.get(claim.originating_agent) if claim else None
+            if claim is None or source is None:
+                continue
+            target = self._relevant_target(source, completed, plan, claim.claim_text) or source
+            valid_evidence = [ref for ref in claim.evidence_references if ref in evidence_by_id]
+            if review.has_contradictions:
+                add_trigger(
+                    DeliberationTriggerType.REVIEWER_DISAGREEMENT, source, target, claim.claim_id,
+                    "Independent review identified a contradiction requiring clarification.",
+                    claim.claim_text, evidence_ids=valid_evidence, priority=DeliberationPriority.HIGH,
+                )
+            if not review.is_supported_by_evidence:
+                add_trigger(
+                    DeliberationTriggerType.UNSUPPORTED_MATERIAL_CLAIM, source, target, claim.claim_id,
+                    "Independent review did not establish support for this claim.",
+                    claim.claim_text, evidence_ids=valid_evidence,
+                )
+            if review.uncertainty_notes or claim.uncertainty_notes:
+                add_trigger(
+                    DeliberationTriggerType.MATERIAL_UNCERTAINTY, source, target, claim.claim_id,
+                    "The claim has unresolved uncertainty identified in its review or provenance.",
+                    claim.claim_text, evidence_ids=valid_evidence,
                 )
 
         # A clarification can contradict a claim without itself becoming a claim.
@@ -252,16 +348,20 @@ class DeliberationPolicy:
             target = self._relevant_target(result, completed, plan, entry["text"])
             if target is None:
                 continue
-            has_verified_external_evidence = any(
-                isinstance(item, dict)
-                and item.get("verified_external") is True
-                and item.get("source_type") in {
-                    "TOOL_RETRIEVED",
-                    "BENCHMARK_DATA",
-                    "USER_PROVIDED_ARTIFACT",
-                }
-                for item in result.evidence_items
-            )
+            ledger_claim = claims_by_id.get(entry["reference"])
+            if ledger_claim is not None:
+                has_verified_external_evidence = any(
+                    evidence_by_id[ref].is_external
+                    for ref in ledger_claim.evidence_references if ref in evidence_by_id
+                )
+            else:
+                has_verified_external_evidence = any(
+                    isinstance(item, dict) and item.get("source") == "retrieved_source"
+                    and item.get("source_id") and item.get("chunk_id")
+                    and item.get("supporting_content")
+                    and item.get("source_type") in {"TOOL_RETRIEVED", "BENCHMARK_DATA", "USER_PROVIDED_ARTIFACT"}
+                    for item in result.evidence_items
+                )
             if kind == ClaimKind.EMPIRICAL_RESULT and not has_verified_external_evidence:
                 add_trigger(
                     DeliberationTriggerType.UNSUPPORTED_EMPIRICAL_CLAIM,
@@ -392,20 +492,20 @@ class DeliberationPolicy:
         source_subtask = next((item for item in plan.subtasks if item.id == source.subtask_id), None)
         dependencies = set(source_subtask.dependencies if source_subtask else [])
         candidates = [result for result in results if result.agent_id != source.agent_id]
-        dependent_candidates = [
-            result for result in candidates
-            if result.subtask_id in dependencies
-            or source.subtask_id in {
-                item.id for item in plan.subtasks if result.subtask_id in item.dependencies
-            }
-        ]
-        ranked = dependent_candidates or candidates
-        ranked = sorted(
-            ranked,
-            key=lambda result: cls._overlap(text, result.output + " " + " ".join(result.findings) + " " + result.role),
-            reverse=True,
-        )
-        if not ranked or cls._overlap(text, ranked[0].output + " " + " ".join(ranked[0].findings) + " " + ranked[0].role) == 0:
+        subtasks = {item.id: item for item in plan.subtasks}
+        def rank(result: TaskResult) -> tuple[int, int, str]:
+            subtask = subtasks.get(result.subtask_id)
+            scope = result.output + " " + " ".join(result.findings) + " " + result.role
+            if subtask:
+                scope += " " + subtask.objective + " " + subtask.instructions
+            overlap = cls._overlap(text, scope)
+            dependent = result.subtask_id in dependencies or bool(
+                subtask and source.subtask_id in subtask.dependencies
+            )
+            return (-overlap, -int(dependent), result.subtask_id)
+        ranked = [result for result in candidates if rank(result)[0] < 0]
+        ranked.sort(key=rank)
+        if not ranked:
             return None
         return ranked[0]
 
@@ -429,11 +529,150 @@ class DeliberationPolicy:
 
     @classmethod
     def _contradictory(cls, left: str, right: str) -> bool:
-        left_numbers = set(_NUMBER_PATTERN.findall(left.casefold()))
-        right_numbers = set(_NUMBER_PATTERN.findall(right.casefold()))
-        left_negative = bool(cls._tokens(left) & _NEGATION_TERMS)
-        right_negative = bool(cls._tokens(right) & _NEGATION_TERMS)
-        return bool(left_numbers and right_numbers and left_numbers != right_numbers) or left_negative != right_negative
+        # Only compare the same wording and qualifiers; overlapping topics alone
+        # do not establish that different numbers or negations are incompatible.
+        def parts(text: str) -> tuple[list[str], list[str], bool]:
+            words = re.findall(r"\d+(?:\.\d+)?|[a-z]+|%", text.casefold())
+            numbers = [word for word in words if re.fullmatch(r"\d+(?:\.\d+)?", word)]
+            negative = any(word in _NEGATION_TERMS for word in words)
+            comparable = [
+                word for word in words
+                if not re.fullmatch(r"\d+(?:\.\d+)?", word)
+                and word not in _NEGATION_TERMS
+                and word not in {"a", "an", "the"}
+            ]
+            return comparable, numbers, negative
+
+        left_words, left_numbers, left_negative = parts(left)
+        right_words, right_numbers, right_negative = parts(right)
+        if left_words != right_words or len(left_words) < 2:
+            return False
+        qualifiers = {"under", "below", "above", "over", "less", "more", "least", "most",
+                      "minimum", "maximum", "approximately", "around", "about", "roughly",
+                      "nearly", "estimated", "between", "up"}
+        numeric_conflict = (
+            len(left_numbers) == len(right_numbers) == 1
+            and left_numbers != right_numbers
+            and not qualifiers.intersection(left_words)
+            and not re.search(r"[<>]", left + right)
+        )
+        return numeric_conflict or (
+            left_numbers == right_numbers and left_negative != right_negative
+        )
+
+    @classmethod
+    def build_plan(
+        cls,
+        execution_id: str,
+        task_plan: TaskPlan,
+        results: Sequence[TaskResult],
+        triggers: Sequence[DeliberationTrigger],
+        contract: ExecutionModeContract,
+        *,
+        remaining_tokens: int,
+        remaining_requests: int,
+        evidence: Optional[Sequence[Evidence]] = None,
+        max_discussions: Optional[int] = None,
+        max_messages: Optional[int] = None,
+    ) -> DeliberationPlan:
+        """Create a provider-free plan; its snapshot never reserves resources."""
+        enabled = contract.deliberation_enabled
+        results_by_subtask = {item.subtask_id: item for item in results if item.status == TaskStatus.COMPLETED and not item.error}
+        subtasks = {item.id: item for item in task_plan.subtasks}
+        evidence_by_id = {item.evidence_id: item for item in (evidence or [])}
+        discussions: List[DeliberationDiscussion] = []
+        grouped: Dict[tuple[tuple[str, ...], tuple[str, ...]], DeliberationDiscussion] = {}
+        planned_messages = 0
+        planned_requests = 0
+        if enabled and remaining_tokens > 0 and remaining_requests > 0:
+            for trigger in triggers:
+                if not trigger.deliberation_warranted:
+                    continue
+                participants = list(dict.fromkeys([trigger.source_agent_id, trigger.target_agent_id]))
+                if len(participants) < 2 or len(participants) > contract.max_specialists:
+                    continue
+                for evidence_id in trigger.related_evidence_ids:
+                    item = evidence_by_id.get(evidence_id)
+                    if item and item.originating_agent and item.originating_agent not in participants:
+                        if any(result.agent_id == item.originating_agent for result in results_by_subtask.values()):
+                            participants.append(item.originating_agent)
+                for subtask_id in (trigger.source_subtask_id, trigger.target_subtask_id):
+                    subtask = subtasks.get(subtask_id or "")
+                    for dependency in subtask.dependencies if subtask else []:
+                        owner = results_by_subtask.get(dependency)
+                        dependency_task = subtasks.get(dependency)
+                        scope = (owner.output + " " + " ".join(owner.findings)) if owner else ""
+                        if dependency_task:
+                            scope += " " + dependency_task.objective
+                        if (owner and owner.agent_id not in participants
+                                and cls._overlap(trigger.related_claim_text or trigger.reason, scope) >= 2):
+                            participants.append(owner.agent_id)
+                participants = participants[:contract.max_specialists]
+                trigger.relevant_agent_ids = participants
+                references = list(dict.fromkeys(
+                    ref for ref in [trigger.claim_reference, *trigger.related_claim_references] if ref
+                ))
+                key = (tuple(sorted(participants)), tuple(sorted(references)))
+                existing = grouped.get(key) if references else None
+                if existing is not None:
+                    existing.trigger_ids.append(trigger.trigger_id)
+                    for evidence_id in trigger.related_evidence_ids:
+                        if evidence_id not in existing.evidence_ids:
+                            existing.evidence_ids.append(evidence_id)
+                    if trigger.reason not in existing.objective:
+                        existing.objective += " " + trigger.reason
+                    if trigger.reason not in existing.objectives:
+                        existing.objectives.append(trigger.reason)
+                    if trigger.priority == DeliberationPriority.HIGH:
+                        existing.priority = DeliberationPriority.HIGH
+                    continue
+                discussion_limit = min(contract.max_deliberation_messages // 2, remaining_requests)
+                if max_discussions is not None:
+                    discussion_limit = min(discussion_limit, max(0, max_discussions))
+                message_limit = min(
+                    contract.max_deliberation_messages,
+                    max_messages if max_messages is not None else contract.max_deliberation_messages,
+                )
+                message_cost = 3 if references else 2
+                request_cost = 3 if references else 1
+                if (len(discussions) >= discussion_limit or planned_messages + message_cost > message_limit
+                        or planned_requests + request_cost > remaining_requests):
+                    continue
+                discussion = DeliberationDiscussion(
+                    trigger_id=trigger.trigger_id,
+                    trigger_ids=[trigger.trigger_id],
+                    participant_ids=participants,
+                    claim_references=references,
+                    claim_ids=list(trigger.related_claim_ids),
+                    evidence_ids=list(trigger.related_evidence_ids),
+                    objective=trigger.reason,
+                    objectives=[trigger.reason],
+                    priority=trigger.priority,
+                )
+                discussions.append(discussion)
+                planned_messages += message_cost
+                planned_requests += request_cost
+                if references:
+                    grouped[key] = discussion
+        def unique(values: Iterable[str]) -> List[str]:
+            return list(dict.fromkeys(values))
+
+        return DeliberationPlan(
+            execution_id=execution_id,
+            discussions=discussions,
+            trigger_ids=unique(trigger_id for item in discussions for trigger_id in item.trigger_ids),
+            participant_ids=unique(agent for item in discussions for agent in item.participant_ids),
+            claim_references=unique(ref for item in discussions for ref in item.claim_references),
+            claim_ids=unique(ref for item in discussions for ref in item.claim_ids),
+            evidence_ids=unique(ref for item in discussions for ref in item.evidence_ids),
+            max_rounds=contract.max_deliberation_rounds if enabled else 0,
+            max_exchanges=min(contract.max_deliberation_messages // 2, remaining_requests) if enabled else 0,
+            max_exchanges_per_claim=contract.max_deliberation_exchanges_per_claim if enabled else 0,
+            max_messages=contract.max_deliberation_messages if enabled else 0,
+            max_messages_per_agent=contract.max_deliberation_messages_per_agent if enabled else 0,
+            token_budget=min(contract.deliberation_token_budget, max(0, remaining_tokens)) if enabled else 0,
+            timeout_seconds=contract.deliberation_timeout_seconds if enabled else 0,
+        )
 
 
 __all__ = ["DeliberationPolicy", "temporary_claim_reference"]

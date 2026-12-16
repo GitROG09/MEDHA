@@ -17,25 +17,36 @@ from utils.helpers import utcnow_iso
 from utils.logger import get_logger
 from utils.retry import (
     LLMBudgetExceededError,
+    LLMCostPolicyError,
     LLMError,
     LLMQuotaExhaustedError,
+    LLMQuotaStateUnknownError,
     LLMStructuredOutputError,
+    user_safe_error_message,
 )
 from utils.token_tracker import TokenTracker
 
 logger = get_logger("execution_engine")
 
 
-def _describe_exception(error: Exception) -> str:
-    description = f"{type(error).__name__}: {error}"
-    original = error.__cause__
-    if original is not None:
-        description += f" (original {type(original).__name__}: {original})"
-    return description
+class ExecutionCancelledError(asyncio.CancelledError):
+    """Cancellation carrying the completed and terminalized specialist results."""
+
+    def __init__(self, partial_results: List[TaskResult]) -> None:
+        super().__init__("MEDHA specialist execution was cancelled.")
+        self.partial_results = [result.model_copy(deep=True) for result in partial_results]
 
 
 def _format_subtask_error(error: Exception, subtask_id: str) -> str:
-    if isinstance(error, (LLMBudgetExceededError, LLMQuotaExhaustedError)):
+    if isinstance(
+        error,
+        (
+            LLMBudgetExceededError,
+            LLMCostPolicyError,
+            LLMQuotaExhaustedError,
+            LLMQuotaStateUnknownError,
+        ),
+    ):
         category = "Budget/quota interruption"
     elif isinstance(error, LLMStructuredOutputError):
         category = "Structured output validation failure"
@@ -45,7 +56,16 @@ def _format_subtask_error(error: Exception, subtask_id: str) -> str:
         category = "Provider/API failure"
     else:
         category = "Specialist execution failure"
-    return f"{category} [subtask {subtask_id}]: {_describe_exception(error)}"
+    original_type = (
+        f" (caused by {type(error.__cause__).__name__})"
+        if error.__cause__ is not None
+        else ""
+    )
+    safe_message = user_safe_error_message(error)
+    return (
+        f"{category} [subtask {subtask_id}]: {type(error).__name__}{original_type}. "
+        f"{safe_message}"
+    )
 
 
 class ExecutionEngine:
@@ -174,22 +194,23 @@ class ExecutionEngine:
                     task_map=tasks,
                     task_manager=task_manager,
                     deadline=deadline,
+                    agent_factory=agent_factory,
                     event_callback=event_callback,
                 )
                 unfinished = {task for task in tasks if not task.done()}
                 for task in unfinished:
                     task.cancel()
                 await self._cancel_and_wait(unfinished)
-                self._record_terminal_tasks(
-                    unfinished,
-                    tasks,
-                    task_manager,
-                    agent_factory,
-                    TaskStatus.CANCELLED,
-                    "Parent MEDHA execution was cancelled.",
+                self._record_finished_tasks(
+                    done_tasks=unfinished,
+                    task_map=tasks,
+                    task_manager=task_manager,
+                    deadline=deadline,
+                    agent_factory=agent_factory,
                     event_callback=event_callback,
                 )
-                raise
+                task_manager.cancel_unfinished_subtasks("Parent MEDHA execution was cancelled.")
+                raise ExecutionCancelledError(self._ordered_results(task_manager, plan.subtasks))
 
             timed_out = set()
             if pending:
@@ -198,16 +219,18 @@ class ExecutionEngine:
                     task.cancel()
                 cancellation_received = await self._cancel_and_wait(pending)
                 if cancellation_received:
-                    self._record_terminal_tasks(
-                        pending,
-                        tasks,
-                        task_manager,
-                        agent_factory,
-                        TaskStatus.CANCELLED,
-                        "Parent MEDHA execution was cancelled during timeout cleanup.",
+                    self._record_finished_tasks(
+                        done_tasks=pending,
+                        task_map=tasks,
+                        task_manager=task_manager,
+                        deadline=deadline,
+                        agent_factory=agent_factory,
                         event_callback=event_callback,
                     )
-                    raise asyncio.CancelledError
+                    task_manager.cancel_unfinished_subtasks(
+                        "Parent MEDHA execution was cancelled during timeout cleanup."
+                    )
+                    raise ExecutionCancelledError(self._ordered_results(task_manager, plan.subtasks))
 
             timed_out.update(
                 task
@@ -219,6 +242,7 @@ class ExecutionEngine:
                 task_map=tasks,
                 task_manager=task_manager,
                 deadline=deadline,
+                agent_factory=agent_factory,
                 event_callback=event_callback,
             )
 
@@ -310,12 +334,21 @@ class ExecutionEngine:
         except BaseException:
             return float("inf")
 
+    @staticmethod
+    def _ordered_results(task_manager, subtasks) -> List[TaskResult]:
+        return [
+            task_manager.results[subtask.id].model_copy(deep=True)
+            for subtask in subtasks
+            if subtask.id in task_manager.results
+        ]
+
     def _record_finished_tasks(
         self,
         done_tasks,
         task_map,
         task_manager,
         deadline,
+        agent_factory=None,
         event_callback=None,
     ) -> None:
         for task in done_tasks:
@@ -324,11 +357,15 @@ class ExecutionEngine:
                 result, completed_at = task.result()
             except asyncio.CancelledError:
                 reason = "Worker task was cancelled before producing a result."
+                agent = self._find_agent(agent_factory, subtask.id)
+                if agent is not None:
+                    agent.update_status(AgentStatus.CANCELLED)
                 self._record_result_status(
                     task_manager,
                     subtask,
                     TaskStatus.CANCELLED,
                     reason,
+                    agent,
                 )
                 self._emit_event(
                     event_callback,
@@ -339,10 +376,17 @@ class ExecutionEngine:
                     error=reason,
                 )
             except Exception as error:
-                logger.error("Worker for subtask [%s] raised an unhandled exception: %s", subtask.id, error)
+                logger.error(
+                    "Worker for subtask [%s] raised an unhandled exception (%s).",
+                    subtask.id,
+                    type(error).__name__,
+                )
+                agent = self._find_agent(agent_factory, subtask.id)
+                if agent is not None:
+                    agent.update_status(AgentStatus.FAILED)
                 failure = TaskResult(
                     subtask_id=subtask.id,
-                    agent_id="unknown",
+                    agent_id=getattr(agent, "agent_id", "unknown"),
                     role=subtask.role,
                     status=TaskStatus.FAILED,
                     output="",
@@ -361,11 +405,15 @@ class ExecutionEngine:
             else:
                 if completed_at > deadline:
                     reason = f"Execution deadline of {self.timeout_seconds}s expired before the worker completed."
+                    agent = self._find_agent(agent_factory, subtask.id)
+                    if agent is not None:
+                        agent.update_status(AgentStatus.TIMED_OUT)
                     self._record_result_status(
                         task_manager,
                         subtask,
                         TaskStatus.TIMED_OUT,
                         reason,
+                        agent,
                     )
                     self._emit_event(
                         event_callback,
@@ -388,6 +436,19 @@ class ExecutionEngine:
                         error=result.error,
                         details={"duration_seconds": result.duration_seconds},
                     )
+
+    @staticmethod
+    def _find_agent(agent_factory, subtask_id: str):
+        if agent_factory is None:
+            return None
+        agents = agent_factory.list_agents()
+        return next(
+            (
+                agent for agent in agents
+                if getattr(agent, "assigned_subtask_id", None) == subtask_id
+            ),
+            None,
+        )
 
     def _record_terminal_tasks(
         self,
@@ -631,7 +692,12 @@ class ExecutionEngine:
 
             except Exception as e:
                 duration = round(time.perf_counter() - start_time, 3)
-                logger.error(f"Subtask [{subtask.id}] agent [{agent.role}] failed: {e}")
+                logger.error(
+                    "Subtask [%s] agent [%s] failed (%s).",
+                    subtask.id,
+                    agent.role,
+                    type(e).__name__,
+                )
                 result = TaskResult(
                     subtask_id=subtask.id,
                     agent_id=agent.agent_id,

@@ -11,6 +11,7 @@ from utils.helpers import generate_id, utcnow_iso
 from utils.logger import ExecutionRecord, get_logger
 from utils.token_tracker import TokenTracker
 from utils.privacy import active_storage_mode, current_storage_mode, storage_mode_context
+from utils.cost_policy import ExecutionBudget, evaluation_budget_scope
 
 logger = get_logger("baseline")
 
@@ -79,8 +80,13 @@ class SingleAgentBaseline:
         task: str,
         accounting_context: Optional[AccountingContext] = None,
         storage_mode: Optional[str] = None,
+        evaluation_budget: Optional[ExecutionBudget] = None,
     ) -> BaselineResult:
         mode = storage_mode or active_storage_mode() or self.storage_mode
+        if evaluation_budget is not None:
+            async with evaluation_budget_scope(evaluation_budget):
+                with storage_mode_context(mode):
+                    return await self._run(task, accounting_context=accounting_context)
         with storage_mode_context(mode):
             return await self._run(task, accounting_context=accounting_context)
 

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, List, Optional
 from urllib.parse import urlsplit
 
+from api.security import sanitize_payload
 from benchmark.baseline import SingleAgentBaseline
 from benchmark.evaluator import BenchmarkEvaluator
 from config import settings
@@ -42,6 +43,10 @@ def _console_text(text: Any) -> str:
     return str(text or "").translate(_TYPOGRAPHIC_TO_ASCII)
 
 
+def _safe_answer_for_console(text: Any) -> str:
+    return _console_text(sanitize_payload(text))
+
+
 _DIRECT_ANSWER_HEADING = re.compile(r"^#{1,6}\s*direct answer\s*:?\s*$", re.IGNORECASE)
 _SAFE_DIAGNOSTIC_LABEL = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 _SAFE_REFERENCE_IDENTIFIER = re.compile(
@@ -68,6 +73,30 @@ _SENSITIVE_REFERENCE_PATTERNS = (
 )
 
 
+def _print_cancelled_partial_result(error: asyncio.CancelledError) -> None:
+    partial_result = getattr(error, "partial_result", None)
+    if not isinstance(partial_result, dict):
+        print("\nExecution was cancelled before partial results could be recovered.")
+        return
+    print("\n" + _safe_answer_for_console(
+        partial_result.get("final_answer", "Execution cancelled.")
+    ))
+    for result in partial_result.get("task_results", []):
+        if not isinstance(result, dict):
+            continue
+        safe_result = sanitize_payload(result, max_length=4_000)
+        status = _console_text(safe_result.get("status", "UNKNOWN"))
+        print(
+            f"\n--- Specialist task {status} "
+            "(partial execution; synthesis/review may be incomplete) ---"
+        )
+        print(f"Subtask: {_console_text(safe_result.get('subtask_id', 'unknown'))}")
+        if status == "COMPLETED":
+            print(_console_text(safe_result.get("output", "")))
+        elif safe_result.get("error"):
+            print(_console_text(safe_result["error"]))
+
+
 def _direct_answer(report: str) -> Optional[str]:
     """Return the body of the report's 'Direct Answer' section, or None if absent."""
     lines = (report or "").splitlines()
@@ -86,8 +115,8 @@ def _direct_answer(report: str) -> Optional[str]:
 
 def _answer_for_console(report: str, full: bool) -> str:
     if full:
-        return _console_text(report)
-    return _console_text(_direct_answer(report) or report)
+        return _safe_answer_for_console(report)
+    return _safe_answer_for_console(_direct_answer(report) or report)
 
 
 def _safe_diagnostic_label(value: Any) -> str:
@@ -280,7 +309,10 @@ async def run_interactive_session(
         sys.exit(1)
 
     storage_mode = "persistent" if persistent else settings.MEDHA_STORAGE_MODE
-    orchestrator = MedhaOrchestrator(storage_mode=storage_mode)
+    orchestrator = MedhaOrchestrator(
+        storage_mode=storage_mode,
+        execution_mode=execution_mode,
+    )
 
     while True:
         try:
@@ -303,7 +335,7 @@ async def run_interactive_session(
             print("======================================================================")
             print("                           FINAL ANSWER                               ")
             print("======================================================================\n")
-            print(_console_text(result.final_answer))
+            print(_safe_answer_for_console(result.final_answer))
             print("\n======================================================================")
             print("                       EXECUTION SUMMARY                              ")
             print("======================================================================")
@@ -311,6 +343,10 @@ async def run_interactive_session(
 
             print("======================================================================\n")
 
+        except asyncio.CancelledError as cancellation:
+            _print_cancelled_partial_result(cancellation)
+            print("\nExecution stopped safely.")
+            break
         except (KeyboardInterrupt, EOFError):
             print("\n\nOperation interrupted by user. Gracefully shutting down...")
             break
@@ -329,16 +365,23 @@ async def run_single_task(
     """Run a single task passed via command line."""
     validate_settings()
     storage_mode = "persistent" if persistent else settings.MEDHA_STORAGE_MODE
-    orchestrator = MedhaOrchestrator(storage_mode=storage_mode)
-    print("Executing MEDHA task...\n")
-    result = await orchestrator.run_task(
-        task_text,
-        documents=documents,
-        source_urls=source_urls,
+    orchestrator = MedhaOrchestrator(
         storage_mode=storage_mode,
-        diagnostics_callback=_print_execution_diagnostics,
+        execution_mode=execution_mode,
     )
-    print(_console_text(result.final_answer))
+    print("Executing MEDHA task...\n")
+    try:
+        result = await orchestrator.run_task(
+            task_text,
+            documents=documents,
+            source_urls=source_urls,
+            storage_mode=storage_mode,
+            diagnostics_callback=_print_execution_diagnostics,
+        )
+    except asyncio.CancelledError as cancellation:
+        _print_cancelled_partial_result(cancellation)
+        raise SystemExit(130) from None
+    print(_safe_answer_for_console(result.final_answer))
     print("\n--- Summary ---")
     _print_result_summary(result)
     if not full_report and result.storage_mode == "persistent":
@@ -384,6 +427,43 @@ async def run_benchmark_cli(
     }, indent=2))
 
 
+async def run_paired_evaluation_cli(
+    *,
+    task: Optional[str] = None,
+    task_ids: Optional[List[str]] = None,
+    persistent_authorized: bool = False,
+    dry_run: bool = False,
+) -> None:
+    """Run the opt-in paired baseline/MEDHA workflow without altering four-arm runs."""
+    if dry_run:
+        from benchmark.paired_evaluation import PairedEvaluationRunner
+
+        runner = PairedEvaluationRunner()
+        result = runner.preflight(task=task, task_ids=task_ids)
+        print(json.dumps(result, indent=2))
+        if result["status"] == "FAIL":
+            sys.exit(2)
+        return
+    if not persistent_authorized:
+        print("Paired evaluation artifacts require explicit persistence authorization; rerun with --persistent.")
+        sys.exit(2)
+    from benchmark.paired_evaluation import PairedEvaluationRunner
+
+    runner = PairedEvaluationRunner()
+
+    with storage_mode_context("persistent"):
+        result = await runner.run(task=task, task_ids=task_ids)
+    print(json.dumps({
+        "experiment_id": result["experiment_id"],
+        "status": result["status"],
+        "readiness": result["readiness"],
+        "budget_usage": result["budget_usage"],
+        "artifact_paths": result["artifact_paths"],
+    }, indent=2))
+    if result["status"] == "BLOCKED":
+        sys.exit(2)
+
+
 def main():
     """CLI Entry point with flag parsing."""
     # Windows consoles default to cp1252, which cannot print many model-generated characters.
@@ -392,7 +472,7 @@ def main():
             stream.reconfigure(encoding="utf-8", errors="replace")
 
     parser = argparse.ArgumentParser(
-        description="MEDHA: Single-pass LLM execution system"
+        description="MEDHA: Multi-agent execution with configurable provider routing"
     )
     parser.add_argument(
         "--task",
@@ -410,6 +490,23 @@ def main():
     parser.add_argument("--benchmark-repetitions", type=int, default=1, help="Positive repetitions per case")
     parser.add_argument("--experiment-id", type=str, help="Safe explicit ID used in benchmark export filenames")
     parser.add_argument("--benchmark-output", type=Path, help="Output directory for experiment JSON and CSV")
+    parser.add_argument(
+        "--paired-evaluation",
+        action="store_true",
+        help="Run one explicitly selected baseline/MEDHA pair under a shared evaluation budget",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preflight a paired evaluation without creating artifacts or dispatching requests",
+    )
+    parser.add_argument("--paired-task", type=str, help="Explicit prompt for one paired evaluation task")
+    parser.add_argument(
+        "--paired-task-id",
+        action="append",
+        dest="paired_task_ids",
+        help="Benchmark dataset task ID to include in a paired evaluation; may be repeated",
+    )
     parser.add_argument(
         "--baseline",
         type=str,
@@ -433,7 +530,7 @@ def main():
     parser.add_argument(
         "--mode",
         choices=[mode.value for mode in ExecutionMode],
-        help="Deprecated compatibility option; single-pass execution does not use specialist modes",
+        help="Execution policy for the multi-agent workflow (defaults to MEDHA_EXECUTION_MODE)",
     )
     parser.add_argument("--document", action="append", dest="documents", help="Local PDF/DOCX/text source; may be repeated")
     parser.add_argument("--source-url", action="append", dest="source_urls", help="Approved HTTPS source URL; may be repeated")
@@ -462,17 +559,36 @@ def main():
             parser.error("--benchmark-output must remain inside the benchmark output directory")
     if not args.benchmark and any((args.benchmark_cases is not None, args.experiment_id, args.benchmark_output is not None, args.benchmark_repetitions != 1)):
         parser.error("benchmark options require --benchmark")
+    paired_selection_supplied = args.paired_task is not None or args.paired_task_ids is not None
+    if args.dry_run and not args.paired_evaluation:
+        parser.error("--dry-run is only supported with --paired-evaluation")
+    if args.paired_evaluation:
+        if args.benchmark or args.baseline or args.mcp or args.task or args.documents or args.source_urls:
+            parser.error("--paired-evaluation cannot be combined with other execution modes")
+        if (args.paired_task is None) == (args.paired_task_ids is None):
+            parser.error("Choose exactly one of --paired-task or --paired-task-id")
+        if args.paired_task is not None and not args.paired_task.strip():
+            parser.error("--paired-task cannot be empty")
+        if args.paired_task_ids is not None and len(args.paired_task_ids) > 2:
+            parser.error("--paired-evaluation accepts at most two task IDs")
+        if args.dry_run and args.persistent:
+            parser.error("--persistent is not needed or allowed for a no-artifact preflight")
+        if not args.persistent and not args.dry_run:
+            parser.error("--paired-evaluation requires --persistent to authorize artifact retention")
+    elif paired_selection_supplied:
+        parser.error("--paired-task and --paired-task-id require --paired-evaluation")
     if (args.documents or args.source_urls) and not args.task:
         parser.error("--document and --source-url require --task")
     if args.mcp and args.persistent:
         parser.error("For MCP Persistent Mode, set MEDHA_STORAGE_MODE=persistent before starting the server.")
-    if args.mode and (args.mcp or args.benchmark or args.baseline):
+    if args.mode and (args.mcp or args.benchmark or args.baseline or args.paired_evaluation):
         parser.error("--mode applies only to orchestrated task or interactive runs.")
 
-    startup_mode = "persistent" if args.persistent else settings.MEDHA_STORAGE_MODE
-    cleanup_report = cleanup_stale_workspaces(startup_mode)
-    if cleanup_report["failed"]:
-        logger.warning("Startup cleanup could not remove %d expired execution workspace(s).", cleanup_report["failed"])
+    if not args.dry_run:
+        startup_mode = "persistent" if args.persistent else settings.MEDHA_STORAGE_MODE
+        cleanup_report = cleanup_stale_workspaces(startup_mode)
+        if cleanup_report["failed"]:
+            logger.warning("Startup cleanup could not remove %d expired execution workspace(s).", cleanup_report["failed"])
 
     if args.mcp:
         from mcp_server.server import main as mcp_main
@@ -485,11 +601,19 @@ def main():
             output_directory=args.benchmark_output,
             persistent_authorized=args.persistent,
         ))
+    elif args.paired_evaluation:
+        asyncio.run(run_paired_evaluation_cli(
+            task=args.paired_task,
+            task_ids=args.paired_task_ids,
+            persistent_authorized=args.persistent,
+            dry_run=args.dry_run,
+        ))
     elif args.baseline:
         validate_settings()
         baseline = SingleAgentBaseline(storage_mode="persistent" if args.persistent else settings.MEDHA_STORAGE_MODE)
         res = asyncio.run(baseline.run(args.baseline))
-        print(_console_text(res.answer))
+        print("Single-agent baseline: independent verification was not performed.")
+        print(_safe_answer_for_console(res.answer))
     elif args.task:
         asyncio.run(run_single_task(
             args.task,

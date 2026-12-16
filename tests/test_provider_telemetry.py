@@ -701,7 +701,7 @@ async def test_normal_medha_execution_persists_provider_calls_without_benchmark_
         lambda record, filepath=None, **kwargs: saved_records.append(record.to_dict()) or filepath,
     )
 
-    result = await orchestrator.run_task(task)
+    result = await orchestrator._run_single_pass_task(task)
 
     assert result.status == "SUCCESS"
     assert result.execution_mode == "single_pass"

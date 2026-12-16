@@ -16,7 +16,8 @@ class AnalystAgent(SpecialistAgent):
         return (
             f"{base}\n\n"
             f"ANALYST DIRECTIVE:\n"
-            f"Decompose the problem quantitatively where feasible. Quantify throughput, latency, costs, "
-            f"scaling ceilings, and risk factors. Scrutinize hidden interdependencies."
+            f"Quantify throughput, latency, costs, scaling ceilings, and risk factors only when supplied data "
+            f"supports the calculation; show the supplied inputs and arithmetic. Otherwise state that the value "
+            f"is unknown and do not invent a figure. Scrutinize hidden interdependencies."
         )
 

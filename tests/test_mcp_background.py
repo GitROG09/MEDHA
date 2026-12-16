@@ -88,6 +88,10 @@ async def test_ephemeral_background_result_is_memory_only_and_consumed(tmp_path)
     async def runner():
         result = create_result()
         result.storage_mode = "ephemeral"
+        result.synthesis_audit = {
+            "original_synthesis_unverified": "Unvalidated assertion.",
+            "findings": [{"text": "Unvalidated assertion.", "classification": "unmapped"}],
+        }
         return result
 
     submitted = await registry.submit("Sensitive task", runner)
@@ -100,6 +104,8 @@ async def test_ephemeral_background_result_is_memory_only_and_consumed(tmp_path)
     delivered = await get_execution_result_impl(submitted["job_id"], registry=registry)
 
     assert delivered["result"]["final_answer"] == "Background task completed"
+    assert "original_synthesis_unverified" not in delivered["result"]["synthesis_audit"]
+    assert delivered["result"]["synthesis_audit"]["findings"] == [{"classification": "unmapped"}]
     after_delivery = await registry.get_job(submitted["job_id"], include_result=True)
     assert after_delivery["status"] == "COMPLETED"
     assert after_delivery["result"] is None
@@ -170,6 +176,24 @@ async def test_background_status(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_background_exception_is_sanitized_in_status_and_persistence(tmp_path):
+    registry = ExecutionRegistry(logs_dir=tmp_path, persist_records=True)
+    sensitive_error = "Authorization: Bearer test-provider-secret"
+
+    async def runner():
+        raise RuntimeError(sensitive_error)
+
+    submitted = await registry.submit("Failure test", runner)
+    failed = await wait_for_status(registry, submitted["job_id"], "FAILED")
+    status = await get_execution_status_impl(submitted["job_id"], registry=registry)
+    persisted_record = tmp_path / f"mcp_execution_{submitted['job_id']}.json"
+
+    assert failed["error"] == "The provider request failed; execution stopped safely."
+    assert status["error"] == failed["error"]
+    assert sensitive_error not in persisted_record.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
 async def test_verification_report_by_job_id_is_unavailable(tmp_path):
     registry = ExecutionRegistry(logs_dir=tmp_path, persist_records=True)
 
@@ -189,7 +213,8 @@ async def test_verification_report_by_job_id_is_unavailable(tmp_path):
         registry=registry,
     )
 
-    assert report["available"] is False
+    assert report["available"] is True
+    assert report["status"] == "COMPLETED"
 
 
 @pytest.mark.asyncio
@@ -245,7 +270,7 @@ async def test_failed_ephemeral_execution_clears_task_text(tmp_path):
     failed = await wait_for_status(registry, submitted["job_id"], "FAILED")
 
     assert failed["task"] == ""
-    assert failed["error"] == "RuntimeError"
+    assert failed["error"] == "The provider request failed; execution stopped safely."
     assert list(tmp_path.glob("mcp_execution_*.json")) == []
 
 
@@ -259,11 +284,11 @@ async def test_failed_background_execution_is_persisted(tmp_path):
     submitted = await registry.submit("Failure test", runner)
     failed = await wait_for_status(registry, submitted["job_id"], "FAILED")
 
-    assert "RuntimeError: background failure" in failed["error"]
+    assert failed["error"] == "The provider request failed; execution stopped safely."
     recovered = ExecutionRegistry(logs_dir=tmp_path, persist_records=True)
     recovered_job = await recovered.get_job(submitted["job_id"])
     assert recovered_job["status"] == "FAILED"
-    assert "background failure" in recovered_job["error"]
+    assert recovered_job["error"] == failed["error"]
 
 
 @pytest.mark.asyncio
@@ -279,7 +304,8 @@ async def test_cancellation_is_graceful_and_isolated(tmp_path):
     await started.wait()
     cancelled = await registry.cancel(submitted["job_id"])
 
-    assert cancelled["status"] == "CANCELLED"
+    assert cancelled["status"] == "RUNNING"
+    assert cancelled["cancellation_requested"] is True
     final = await wait_for_status(registry, submitted["job_id"], "CANCELLED")
     assert "cancelled" in final["error"].lower()
 
@@ -337,8 +363,95 @@ async def test_verification_report_does_not_read_legacy_claim_payloads(tmp_path)
     await wait_for_status(registry, submitted["job_id"], "COMPLETED")
     report = await get_verification_report_impl(submitted["job_id"], registry=registry)
 
+    assert report["available"] is True
+    assert report["status"] == "PARTIALLY_COMPLETED"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("scenario", "expected"), [
+    ("not_performed", "NOT_PERFORMED"),
+    ("completed", "COMPLETED"),
+    ("partial", "PARTIALLY_COMPLETED"),
+    ("interrupted", "INTERRUPTED"),
+])
+async def test_verification_status_reflects_retained_execution(tmp_path, scenario, expected):
+    registry = ExecutionRegistry(logs_dir=tmp_path, persist_records=True)
+    result = create_result()
+    if scenario == "not_performed":
+        result.execution_mode = "single_pass"
+        result.verification_report = {"status": "NOT_PERFORMED"}
+    elif scenario in {"partial", "interrupted"}:
+        result.verification_report["total_claims"] = 2
+        result.verification_report["unreviewed_claims"] = [{"claim_id": "c2"}]
+        result.claims.append({"claim_id": "c2", "status": "UNREVIEWED"})
+        if scenario == "interrupted":
+            result.execution_status_reasons = ["verification_interrupted_provider_quota"]
+
+    async def runner():
+        return result
+
+    submitted = await registry.submit("Status fixture", runner)
+    await wait_for_status(registry, submitted["job_id"], "COMPLETED")
+    report = await get_verification_report_impl(submitted["job_id"], registry=registry)
+    assert report["status"] == expected
+    assert report["available"] is (scenario != "not_performed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", [
+    "specialist_execution_stopped_provider_quota",
+    "deliberation_interrupted_local_budget",
+    "claim_extraction_interrupted_provider_quota",
+])
+async def test_verification_reports_interruption_before_any_review(tmp_path, reason):
+    registry = ExecutionRegistry(logs_dir=tmp_path, persist_records=True)
+    result = create_result()
+    result.status = "FAILED"
+    result.execution_status_reasons = [reason]
+    result.verification_report = {
+        "total_claims": 0, "verification_strategy": "ADVERSARIAL", "review_decisions": [],
+    }
+    result.claims = []
+
+    async def runner():
+        return result
+
+    submitted = await registry.submit("Stopped before review", runner)
+    await wait_for_status(registry, submitted["job_id"], "FAILED")
+    report = await get_verification_report_impl(submitted["job_id"], registry=registry)
+    assert report["status"] == "INTERRUPTED"
+
+
+@pytest.mark.asyncio
+async def test_empty_verification_report_is_not_completed(tmp_path):
+    registry = ExecutionRegistry(logs_dir=tmp_path, persist_records=True)
+    result = create_result()
+    result.verification_report = {"total_claims": 0, "verification_strategy": "ADVERSARIAL"}
+    result.claims = []
+
+    async def runner():
+        return result
+
+    submitted = await registry.submit("No review", runner)
+    await wait_for_status(registry, submitted["job_id"], "COMPLETED")
+    report = await get_verification_report_impl(submitted["job_id"], registry=registry)
+    assert report["status"] == "NOT_PERFORMED"
     assert report["available"] is False
-    assert "not performed" in report["message"]
+
+
+@pytest.mark.asyncio
+async def test_reviewed_claims_do_not_hide_incomplete_claim_extraction(tmp_path):
+    registry = ExecutionRegistry(logs_dir=tmp_path, persist_records=True)
+    result = create_result()
+    result.execution_status_reasons = ["claim_extraction_incomplete"]
+
+    async def runner():
+        return result
+
+    submitted = await registry.submit("Incomplete extraction", runner)
+    await wait_for_status(registry, submitted["job_id"], "COMPLETED")
+    report = await get_verification_report_impl(submitted["job_id"], registry=registry)
+    assert report["status"] == "PARTIALLY_COMPLETED"
 
 
 @pytest.mark.asyncio

@@ -28,20 +28,23 @@ export function SettingsPage() {
       <section className="panel"><div className="panel-header"><h3>Execution configuration</h3></div><div className="panel-body settings-list">
         <div className="settings-row"><span>MEDHA version</span><strong>{systemSettings.version}</strong></div>
         <div className="settings-row"><span>Default provider</span><strong>{systemSettings.default_provider.toUpperCase()}</strong></div>
-        <div className="settings-row"><span>Default task path</span><strong>Single pass</strong></div>
-        <div className="settings-row"><span>Combined orchestration modes</span><strong>Lite · Balanced · Advanced</strong></div>
-        <div className="settings-row"><span>Combined default mode</span><strong>{systemSettings.execution_mode === "full" ? "Advanced" : systemSettings.execution_mode}</strong></div>
-        <div className="settings-row"><span>Specialist ceiling (combined mode)</span><strong>{systemSettings.max_concurrency}</strong></div>
+        <div className="settings-row"><span>Default task path</span><strong>Multi-agent orchestration</strong></div>
+        <div className="settings-row"><span>Orchestration modes</span><strong>Lite · Balanced · Advanced</strong></div>
+        <div className="settings-row"><span>Default orchestration mode</span><strong>{systemSettings.execution_mode === "full" ? "Advanced" : systemSettings.execution_mode}</strong></div>
+        <div className="settings-row"><span>Maximum specialists per execution</span><strong>{systemSettings.max_specialists_per_execution}</strong></div>
+        <div className="settings-row"><span>Concurrent specialist workers</span><strong>{systemSettings.max_concurrency}</strong></div>
         <div className="settings-row"><span>Execution timeout</span><strong>{systemSettings.execution_timeout_seconds} s</strong></div>
         <div className="settings-row"><span>Storage mode</span><strong>{systemSettings.storage_mode}</strong></div>
         <div className="settings-row"><span>Logging level</span><strong>{systemSettings.logging_level}</strong></div>
         <div className="settings-row"><span>Input token admission</span><strong>Estimated · {systemSettings.max_input_tokens_per_task}</strong></div>
         <div className="settings-row"><span>Maximum output tokens</span><strong>{systemSettings.max_output_tokens_per_call}</strong></div>
+        <div className="settings-row"><span>Total token reservation ceiling</span><strong>{systemSettings.max_total_tokens_per_task}</strong></div>
+        <div className="settings-row"><span>Zero-cost policy</span><strong>{systemSettings.zero_cost_policy_enabled ? "Enabled · fail closed" : "Disabled · all provider requests blocked"}</strong></div>
         <div className="settings-row"><span>Usage reporting</span><strong>{systemSettings.token_usage_available ? "Provider-reported or estimated fallback" : "Unavailable"}</strong></div>
       </div></section>
       <section className="panel"><div className="panel-header"><h3>Supported providers</h3><span className="eyebrow">NO LIVE PROBE</span></div><div className="panel-body">
-        <p className="metric-note" style={{ lineHeight: 1.65, margin: "0 0 12px" }}>“Configured” reflects safe backend configuration metadata only. It does not claim that a provider is reachable or verified.</p>
-        {systemSettings.providers.map((provider) => <div className="side-stat" key={provider.id} style={{ marginBottom: 9 }}><div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}><strong style={{ margin: 0 }}>{provider.id === "groq" ? "Groq" : "Google Gemini"}</strong><span className={`status-badge ${provider.configured ? "status-success" : "status-pending"}`}>{provider.configuration_status}</span></div><div className="settings-row"><span>Configured model</span><strong>{provider.model || "Unavailable"}</strong></div><div className="settings-row"><span>Verification state</span><strong>Not checked</strong></div></div>)}
+        <p className="metric-note" style={{ lineHeight: 1.65, margin: "0 0 12px" }}>Readiness reflects explicit local configuration only. MEDHA cannot independently verify account billing eligibility or live provider quota.</p>
+        {systemSettings.providers.map((provider) => <div className="side-stat" key={provider.id} style={{ marginBottom: 9 }}><div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}><strong style={{ margin: 0 }}>{provider.id === "groq" ? "Groq" : "Google Gemini"}</strong><span className={`status-badge ${provider.ready ? "status-success" : "status-pending"}`}>{provider.readiness_status.replaceAll("_", " ")}</span></div><div className="settings-row"><span>Configured model</span><strong>{provider.model || "Unavailable"}</strong></div><div className="settings-row"><span>Provider configuration</span><strong>{provider.configuration_status}</strong></div><div className="settings-row"><span>Free-tier permission</span><strong>{provider.free_tier_confirmed ? "Confirmed by operator" : "Not confirmed"}</strong></div><div className="settings-row"><span>Free model allowlist</span><strong>{provider.model_free_tier_approved ? "Approved" : "Not approved"}</strong></div><p className="metric-note">{provider.readiness_message}</p><div className="settings-row"><span>Billing verification</span><strong>Not available</strong></div></div>)}
       </div></section>
     </div>
   </>;

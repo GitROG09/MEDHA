@@ -5,6 +5,12 @@ from pydantic import BaseModel
 
 from config.settings import MAX_LLM_CALLS_PER_TASK, MAX_RETRIES, MODEL_VERSION
 from utils.token_tracker import TokenTracker
+from utils.cost_policy import (
+    active_evaluation_budget,
+    active_execution_budget,
+    conservative_token_estimate,
+    require_provider_readiness,
+)
 from models.provider_call import ProviderCallStatus
 
 T = TypeVar("T", bound=BaseModel)
@@ -102,13 +108,28 @@ class BaseLLMClient(ABC):
         temperature: Optional[float],
         timeout_seconds: Optional[float],
         attempt_recorders: Optional[list[Any]] = None,
+        estimated_input_tokens: Optional[int] = None,
+        reserved_output_tokens: Optional[int] = None,
     ) -> tuple[Any, Any]:
-        """Run and account for exactly one wire request using the shared provider instrumentation."""
+        """Guard, reserve, and account for exactly one external provider request."""
         request_started = False
         response_received = False
         call_recorder = None
+        reservation = None
+        provider_name = getattr(
+            self,
+            "provider_name",
+            self.__class__.__name__.removesuffix("Client").lower(),
+        )
+        budget = active_execution_budget() or self.token_tracker.get_execution_budget()
         try:
             async with self.token_tracker.parallel_request_slot():
+                require_provider_readiness(provider_name, model, self.api_key)
+                reservation = await budget.reserve(
+                    provider_name,
+                    estimated_input_tokens,
+                    reserved_output_tokens,
+                )
                 async with self.token_tracker.track_call(MAX_LLM_CALLS_PER_TASK):
                     async with self.provider_call(
                         attempt_number=attempt_number,
@@ -125,20 +146,65 @@ class BaseLLMClient(ABC):
                                 attempt_recorders.append(call_recorder)
                             except Exception:
                                 pass
+                        reservation.commit()
                         response = await request()
                         response_received = True
                         if call_recorder is not None:
                             call_recorder.set_response_metadata(response)
+                        if (
+                            reservation is not None
+                            and active_evaluation_budget() is budget
+                        ):
+                            input_tokens = (
+                                call_recorder.record.input_tokens
+                                if call_recorder is not None
+                                else None
+                            )
+                            output_tokens = (
+                                call_recorder.record.output_tokens
+                                if call_recorder is not None
+                                else None
+                            )
+                            total_tokens = (
+                                call_recorder.record.total_tokens
+                                if call_recorder is not None
+                                else None
+                            )
+                            if input_tokens is not None and output_tokens is not None:
+                                await reservation.reconcile(
+                                    input_tokens,
+                                    output_tokens,
+                                    total_tokens,
+                                )
+                            elif budget.require_reported_usage:
+                                await budget.stop_for_provider_failure(
+                                    "Provider token usage was not reported; evaluation stopped safely "
+                                    "because the hard token budget could not be verified."
+                                )
                     await self.token_tracker.record_success()
             return response, call_recorder
         except asyncio.CancelledError:
             if request_started and not response_received:
                 await self.token_tracker.record_failure()
             raise
-        except Exception:
+        except Exception as error:
             if request_started and not response_received:
                 await self.token_tracker.record_failure()
+            from utils.retry import (
+                LLMQuotaExhaustedError,
+                LLMQuotaStateUnknownError,
+                classify_error,
+            )
+
+            _, classified = classify_error(error)
+            if isinstance(classified, (LLMQuotaExhaustedError, LLMQuotaStateUnknownError)):
+                await budget.stop_for_provider_failure(
+                    "Execution stopped safely because provider quota state is exhausted or unknown."
+                )
             raise
+        finally:
+            if reservation is not None:
+                await reservation.release_if_uncommitted()
 
     @staticmethod
     def mark_timed_out_provider_calls(call_recorders: list[Any], error: Exception) -> None:
@@ -152,4 +218,47 @@ class BaseLLMClient(ABC):
                 recorder.finish(ProviderCallStatus.TIMED_OUT, error)
             except Exception:
                 continue
+
+    def stop_execution_after_retry_exhaustion(
+        self,
+        attempt_number: int,
+        max_retries: int,
+        error: Exception,
+    ) -> None:
+        if attempt_number <= max_retries:
+            return
+        from utils.retry import (
+            LLMAuthError,
+            LLMCostPolicyError,
+            LLMModelNotFoundError,
+            LLMNetworkError,
+            LLMQuotaExhaustedError,
+            LLMQuotaStateUnknownError,
+            LLMRateLimitError,
+            LLMServerError,
+            LLMTimeoutError,
+            classify_error,
+            user_safe_error_message,
+        )
+
+        _, classified = classify_error(error)
+        if not isinstance(
+            classified,
+            (
+                LLMAuthError,
+                LLMCostPolicyError,
+                LLMModelNotFoundError,
+                LLMNetworkError,
+                LLMQuotaExhaustedError,
+                LLMQuotaStateUnknownError,
+                LLMRateLimitError,
+                LLMServerError,
+                LLMTimeoutError,
+            ),
+        ):
+            return
+        budget = active_execution_budget() or self.token_tracker.get_execution_budget()
+        budget.stop_for_provider_failure_nowait(
+            f"Execution stopped safely: {user_safe_error_message(classified)}"
+        )
 

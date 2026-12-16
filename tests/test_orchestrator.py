@@ -4,36 +4,135 @@ import re
 from unittest.mock import AsyncMock, MagicMock
 import pytest
 
+from config import settings
 from core.llm_client import GeminiClient
+from core.execution_engine import ExecutionCancelledError
 from core.orchestrator import MedhaOrchestrator, MedhaResult
 from benchmark.treatments import get_treatment_preset
 from models.execution_policy import ExecutionMode
 from models.deliberation_models import (
     DeliberationExchange,
+    DeliberationMessage,
+    DeliberationMessageType,
     DeliberationReport,
+    DeliberationResponseOutcome,
     DeliberationRound,
     DeliberationTerminationReason,
     DeliberationTrigger,
     DeliberationTriggerType,
+    DiscussionOutcome,
+    DiscussionOutcomeStatus,
+    ProposedClaimChange,
 )
 from models.schemas import ClaimKind
 from models.agent_models import AgentResponse
 from models.schemas import AgentStatus, ClaimStatus, TaskStatus, VerificationDecision
 from models.task_models import SubTask, TaskPlan, TaskResult
 from models.frozen_plan import FrozenTaskPlan, validate_task_plan
-from models.verification_models import Claim, VerificationReport
+from models.verification_models import Claim, ReviewFeedback, VerificationReport
 from utils.token_tracker import TokenTracker
 from utils.retry import LLMQuotaExhaustedError
 from verification.evidence_ledger import EvidenceLedger
 from verification.claim_extractor import ClaimExtractor
 
 
+@pytest.fixture(autouse=True)
+def allow_multi_specialist_mock_plans(monkeypatch):
+    monkeypatch.setattr(settings, "MAX_CONCURRENT_AGENTS", 4)
+    monkeypatch.setattr(settings, "MAX_SPECIALISTS_PER_EXECUTION", 4)
+
+
+@pytest.mark.parametrize("synthesis", [
+    "The sample contained 50 records.",
+    "[ACCEPTED r] The sample contained 100 records.",
+    "The sample contained 200 records.",
+    "[VERIFIED invented] The sample contained 300 records.",
+    "The sample contained 400 records.",
+])
+def test_synthesis_fails_closed_for_unsupported_assertions_and_statuses(synthesis):
+    from agents.synthesizer_agent import SynthesizerAgent
+
+    def claim(cid, text, status):
+        return Claim(claim_id=cid, claim_text=text, originating_agent="author", status=status)
+
+    report = VerificationReport(
+        total_claims=4,
+        accepted_claims=[claim("s", "The sample contained 10 records.", ClaimStatus.SUPPORTED)],
+        rejected_claims=[claim("r", "The sample contained 100 records.", ClaimStatus.REJECTED)],
+        unverifiable_claims=[claim("v", "The sample contained 200 records.", ClaimStatus.UNVERIFIABLE)],
+        unreviewed_claims=[claim("u", "The sample contained 50 records.", ClaimStatus.UNREVIEWED)],
+    )
+    answer, audit = SynthesizerAgent.enforce_verification(
+        synthesis, report, [{"findings": ["Consider a bounded cache."], "assumptions": []}],
+    )
+    verified, rest = answer.split("## Unverified assertions")
+    unverified, rest = rest.split("## Rejected claims")
+    rejected, recommendations = rest.split("## Recommendations and assumptions")
+    assert "10 records" in verified
+    assert all(text not in verified for text in ("50 records", "100 records", "200 records", "400 records"))
+    assert "50 records" in unverified and "200 records" in unverified
+    assert "100 records" in rejected
+    assert "[ACCEPTED r]" not in answer and "[VERIFIED invented]" not in answer
+    assert "Consider a bounded cache." in recommendations
+    assert audit["original_synthesis_unverified"] == synthesis
+    assert audit["findings"][0]["classification"] != "exact_supported_claim"
+
+
+def test_synthesized_recommendation_is_preserved_as_unverified():
+    from agents.synthesizer_agent import SynthesizerAgent
+
+    answer, audit = SynthesizerAgent.enforce_verification(
+        "Consider a bounded cache.", VerificationReport(), [],
+    )
+    section = answer.split("## Recommendations and assumptions")[1]
+    assert "Consider a bounded cache." in section
+    assert "UNVERIFIED model text" in section
+    assert audit["original_synthesis_unverified"] == "Consider a bounded cache."
+
+
+def test_partial_synthesis_is_never_presented_as_complete():
+    from agents.synthesizer_agent import SynthesizerAgent
+
+    answer, _ = SynthesizerAgent.enforce_verification(
+        "A partial model answer.",
+        VerificationReport(),
+        [],
+        partial=True,
+        stop_reason="One specialist failed.",
+    )
+
+    assert answer.startswith("# Partial Execution")
+    assert "One specialist failed." in answer
+
+
+def test_synthesis_preserves_uncertainty_questions_and_review_limitations():
+    from agents.synthesizer_agent import SynthesizerAgent
+
+    claim = Claim(
+        claim_id="c", claim_text="A test succeeded.", originating_agent="author",
+        status=ClaimStatus.SUPPORTED, limitations=["Only one sample was tested."],
+    )
+    answer, audit = SynthesizerAgent.enforce_verification(
+        "The cache is likely local.\nA test succeeded. An unsupported assertion.",
+        VerificationReport(accepted_claims=[claim]), [],
+        unresolved_questions=["Was peak traffic tested?"],
+    )
+    verified, unverified = answer.split("## Unverified assertions", 1)
+    assert "Only one sample was tested." in verified
+    assert "[UNVERIFIED model text;" in unverified and "The cache is likely local." in unverified
+    assert "A test succeeded. An unsupported assertion." in unverified
+    assert "[UNVERIFIED question]" in unverified and "Was peak traffic tested?" in unverified
+    assert audit["original_synthesis_unverified"] == (
+        "The cache is likely local.\nA test succeeded. An unsupported assertion."
+    )
+
+
 @pytest.mark.parametrize(
-    ("mode", "max_specialists", "concurrency", "repairs", "dependencies", "deliberation"),
+    ("mode", "max_specialists", "concurrency", "repairs", "deliberation"),
     [
-        (ExecutionMode.LITE, 2, 2, 0, False, False),
-            (ExecutionMode.BALANCED, 3, 3, 0, True, False),
-            (ExecutionMode.FULL, 4, 4, 0, True, True),
+        (ExecutionMode.LITE, 2, 2, 0, False),
+        (ExecutionMode.BALANCED, 3, 3, 2, False),
+        (ExecutionMode.FULL, 4, 4, 2, True),
     ],
 )
 @pytest.mark.asyncio
@@ -44,7 +143,6 @@ async def test_execution_mode_profiles_apply_without_changing_review_policy(
     max_specialists,
     concurrency,
     repairs,
-    dependencies,
     deliberation,
 ):
     from config import settings
@@ -68,13 +166,137 @@ async def test_execution_mode_profiles_apply_without_changing_review_policy(
     result = await orchestrator._run_legacy_orchestrated_task("Mode profile test")
 
     assert result.execution_mode == mode.value
-    assert captured["max_subtasks"] == max_specialists
-    assert captured["execution_concurrency"] == concurrency
+    assert captured["max_subtasks"] == min(
+        max_specialists,
+        settings.MAX_SPECIALISTS_PER_EXECUTION,
+    )
+    assert captured["execution_concurrency"] == min(
+        concurrency,
+        settings.MAX_CONCURRENT_AGENTS,
+        settings.MAX_SPECIALISTS_PER_EXECUTION,
+    )
     assert captured["max_repair_iterations"] == repairs
-    assert captured["policy"].execution.honor_dependencies is dependencies
-    assert captured["policy"].verification_enabled is False
+    assert captured["policy"].execution.honor_dependencies is True
+    assert captured["policy"].execution.inject_upstream_results is True
+    assert captured["policy"].execution.route_messages is True
+    assert captured["policy"].verification_enabled is True
     assert captured["policy"].synthesis_enabled is True
     assert captured["policy"].deliberation_enabled is deliberation
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_runs_independent_specialists_concurrently_and_honors_dependencies(monkeypatch):
+    from config import settings
+    from verification.claim_extractor import ClaimExtractionOutcome
+
+    monkeypatch.setattr(settings, "MAX_CONCURRENT_AGENTS", 4)
+    plan = TaskPlan(
+        task="Concurrent orchestration",
+        subtasks=[
+            SubTask(id="T1", role="Source", objective="Produce a source result"),
+            SubTask(id="T2", role="Independent", objective="Produce independent analysis"),
+            SubTask(id="T3", role="Dependent", objective="Use T1", dependencies=["T1"]),
+        ],
+    )
+    active = 0
+    max_active = 0
+    started = set()
+    completed = set()
+
+    async def create_plan(self, task_description, max_subtasks=4):
+        assert max_subtasks >= 2
+        return plan
+
+    class AgentStub:
+        def __init__(self, subtask, task_id):
+            self.agent_id = f"agent_{subtask.id}"
+            self.role = subtask.role
+            self.assigned_subtask_id = subtask.id
+            self.task_id = task_id
+
+        async def execute(self, context=None):
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            started.add(self.assigned_subtask_id)
+            if self.assigned_subtask_id == "T3":
+                assert "T1" in completed
+            await asyncio.sleep(0.02)
+            completed.add(self.assigned_subtask_id)
+            active -= 1
+            return AgentResponse(
+                agent_id=self.agent_id,
+                role=self.role,
+                task_id=self.task_id,
+                subtask_id=self.assigned_subtask_id,
+                content=f"Result for {self.assigned_subtask_id}",
+                status=AgentStatus.COMPLETED,
+            )
+
+        def update_status(self, status):
+            pass
+
+        def get_summary(self):
+            return {"agent_id": self.agent_id, "role": self.role}
+
+    def create_agent(self, subtask, task_id=""):
+        return AgentStub(subtask, task_id)
+
+    monkeypatch.setattr("core.orchestrator.TaskPlanner.create_plan", create_plan)
+    monkeypatch.setattr("core.orchestrator.AgentFactory.create_from_subtask", create_agent)
+    monkeypatch.setattr(
+        "agents.synthesizer_agent.SynthesizerAgent.synthesize",
+        AsyncMock(return_value="Combined result."),
+    )
+    monkeypatch.setattr(
+        "core.orchestrator.ClaimExtractor.extract_claims_with_diagnostics",
+        AsyncMock(return_value=ClaimExtractionOutcome(claims=[], source="mocked")),
+    )
+    orchestrator = MedhaOrchestrator(
+        llm_client=GeminiClient(api_key="mock-key", client=MagicMock()),
+        max_concurrency=4,
+        execution_mode=ExecutionMode.BALANCED.value,
+        storage_mode="ephemeral",
+    )
+
+    result = await orchestrator.run_task("Run concurrent mocked specialists")
+
+    assert result.status == "SUCCESS"
+    assert started == {"T1", "T2", "T3"}
+    assert max_active == 2
+    assert {item["subtask_id"] for item in result.task_results} == {"T1", "T2", "T3"}
+    assert all(item["status"] == TaskStatus.COMPLETED for item in result.task_results)
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_rejects_plan_above_mode_specialist_limit_before_execution(monkeypatch):
+    oversized_plan = TaskPlan(
+        task="Oversized lite plan",
+        subtasks=[
+            SubTask(id=f"T{index}", role=f"Role {index}", objective="Work")
+            for index in range(3)
+        ],
+    )
+    monkeypatch.setattr(
+        "core.orchestrator.TaskPlanner.create_plan",
+        AsyncMock(return_value=oversized_plan),
+    )
+    monkeypatch.setattr(
+        "core.orchestrator.AgentFactory.create_from_subtask",
+        lambda *args, **kwargs: pytest.fail("No specialist may start for an oversized plan."),
+    )
+    orchestrator = MedhaOrchestrator(
+        llm_client=GeminiClient(api_key="mock-key", client=MagicMock()),
+        max_concurrency=4,
+        execution_mode=ExecutionMode.LITE.value,
+        storage_mode="ephemeral",
+    )
+
+    result = await orchestrator.run_task("Reject an oversized mode plan")
+
+    assert result.status == "FAILED"
+    assert "execution_error:ValueError" in result.execution_status_reasons
+    assert result.task_results == []
 
 
 @pytest.mark.asyncio
@@ -86,6 +308,7 @@ async def test_selected_specialist_count_caps_the_balanced_profile(monkeypatch, 
     orchestrator = MedhaOrchestrator(
         llm_client=GeminiClient(api_key="mock-key", client=MagicMock()),
         max_concurrency=1,
+        max_specialists=1,
         execution_mode=ExecutionMode.BALANCED.value,
     )
     captured = {}
@@ -327,11 +550,17 @@ def _install_orchestrator_deliberation_stubs(monkeypatch, specialist_result, del
     async def mock_review(self, *args, **kwargs):
         events.append("review")
         captured["review_kwargs"] = kwargs
-        captured["claims_at_review"] = await kwargs["ledger"].get_all_claims()
+        captured["claims_at_review"] = await kwargs["ledger"].get_all_claims(ClaimStatus.PENDING)
         captured["evidence_at_review"] = {
             claim.claim_id: await kwargs["ledger"].get_evidence_for_claim(claim.claim_id)
             for claim in captured["claims_at_review"]
         }
+        for claim in captured["claims_at_review"]:
+            await kwargs["ledger"].update_claim_status(
+                claim.claim_id,
+                ClaimStatus.UNREVIEWED,
+                reviewer_feedback="Verification was intentionally stubbed in this test.",
+            )
         return []
 
     async def mock_repair(self, *args, **kwargs):
@@ -354,8 +583,68 @@ def _install_orchestrator_deliberation_stubs(monkeypatch, specialist_result, del
 
 
 @pytest.mark.asyncio
+async def test_reviewer_disagreement_is_planned_after_review_without_another_deliberation(monkeypatch):
+    monkeypatch.setattr("config.settings.MAX_CONCURRENT_AGENTS", 4)
+    events = []
+    results = [
+        TaskResult(task_id="task", subtask_id="T1", agent_id="agent_a", role="Source Specialist",
+                   status=TaskStatus.COMPLETED, output="Database replication",
+                   claims=["Database replication is enabled."]),
+        TaskResult(task_id="task", subtask_id="T2", agent_id="agent_b", role="Target Specialist",
+                   status=TaskStatus.COMPLETED, output="Database replication"),
+    ]
+    _install_orchestrator_deliberation_stubs(
+        monkeypatch, results, lambda execution_id: _make_deliberation_report(execution_id), events,
+    )
+
+    async def review(self, *, ledger, **kwargs):
+        events.append("review")
+        claims = await ledger.get_all_claims()
+        return [ReviewFeedback(
+            claim_id=claims[0].claim_id, decision=VerificationDecision.REQUEST_REVISION,
+            reasoning="Contradictory configuration.", has_contradictions=True,
+        )]
+
+    monkeypatch.setattr("core.orchestrator.AdversarialReviewer.review_claims", review)
+    orchestrator = MedhaOrchestrator(
+        llm_client=GeminiClient(api_key="mock-key", client=MagicMock()), execution_mode="full",
+    )
+    result = await orchestrator._run_legacy_orchestrated_task("Database replication task")
+    report = result.deliberation_report
+    assert report is not None
+    assert events.count("deliberation") == 1
+    assert events.index("deliberation") < events.index("review")
+    assert any(t.trigger_type == DeliberationTriggerType.REVIEWER_DISAGREEMENT for t in report.reviewer_triggers)
+    assert report.reviewer_plan is not None
+    assert set(report.reviewer_plan.participant_ids) == {"agent_a", "agent_b"}
+    assert report.reviewer_plan.claim_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["lite", "balanced"])
+async def test_mode_disables_deliberation_even_with_enabled_treatment(monkeypatch, mode):
+    events = []
+    specialist = TaskResult(
+        task_id="task", subtask_id="T1", agent_id="agent_a", role="Source Specialist",
+        status=TaskStatus.COMPLETED, output="Analysis", claims=["A finding is available."],
+    )
+    _install_orchestrator_deliberation_stubs(
+        monkeypatch, specialist, lambda execution_id: _make_deliberation_report(execution_id), events,
+    )
+    orchestrator = MedhaOrchestrator(
+        llm_client=GeminiClient(api_key="mock-key", client=MagicMock()), execution_mode=mode,
+    )
+    result = await orchestrator._run_task(
+        "Task", policy=get_treatment_preset("FULL_MEDHA").policy,
+    )
+    assert result.deliberation_report is None
+    assert "coordinator_constructed" not in events
+
+
+@pytest.mark.asyncio
 async def test_orchestrator_end_to_end_flow(tmp_path, monkeypatch):
     """Verify MedhaOrchestrator coordinates the complete lifecycle with SUCCESS status."""
+    monkeypatch.setattr("config.settings.VERIFICATION_MODE", "strict")
     mock_client = MagicMock()
 
     plan_json = """{
@@ -404,6 +693,13 @@ async def test_orchestrator_end_to_end_flow(tmp_path, monkeypatch):
         prompt_str = str(contents)
         if "Produce a structured JSON plan" in prompt_str or "TaskPlan" in prompt_str:
             return _mock_llm_response(plan_json)
+        elif "Repair only claim" in prompt_str:
+            claim_id = re.search(r"Repair only claim \[([^\]]+)\]", prompt_str).group(1)
+            return _mock_llm_response(json.dumps({
+                "claim_id": claim_id,
+                "revised_claim_text": "Read replicas may scale read operations.",
+                "additional_reasoning": "Removed the unsupported throughput figure.",
+            }))
         elif "AUDIT" in prompt_str:
             m = re.search(r"\[ID:\s*([^\]]+)\]", prompt_str) or re.search(r"Claim ID:\s*([^\n]+)", prompt_str)
             cid = m.group(1).strip() if m else "c1"
@@ -446,9 +742,10 @@ async def test_orchestrator_end_to_end_flow(tmp_path, monkeypatch):
     )
 
     assert isinstance(result, MedhaResult)
-    assert result.status == "SUCCESS"
+    assert result.status == "PARTIAL_FAILURE"
     assert result.execution_id.startswith("exec_")
-    assert "Architectural Synthesis" in result.final_answer
+    assert "Architectural Synthesis" in result.synthesis_audit["original_synthesis_unverified"]
+    assert "## Verified findings" in result.final_answer
     assert len(result.generated_agents) >= 2
     assert len(result.task_results) == 2
     assert len(result.claims) >= 1
@@ -472,9 +769,9 @@ async def test_orchestrator_end_to_end_flow(tmp_path, monkeypatch):
         "synthesis_completed",
         "execution_completed",
     }.issubset(event_types)
-    assert "review_started" not in event_types
-    assert "repair_started" not in event_types
-    assert all(claim["status"] == "UNREVIEWED" for claim in result.claims)
+    assert "review_started" in event_types
+    assert "repair_started" in event_types
+    assert all(claim["status"] == "NEEDS_REVISION" for claim in result.claims)
 
 
 @pytest.mark.asyncio
@@ -573,6 +870,8 @@ async def test_invalid_frozen_plan_is_rejected_without_replanning(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_prepare_frozen_plan_generates_one_valid_deterministic_artifact(monkeypatch):
+    monkeypatch.setattr(settings, "MAX_SPECIALISTS_PER_EXECUTION", 3)
+    monkeypatch.setattr(settings, "MAX_CONCURRENT_AGENTS", 1)
     plan = TaskPlan(
         task="Synthesized plan identity",
         subtasks=[
@@ -588,6 +887,7 @@ async def test_prepare_frozen_plan_generates_one_valid_deterministic_artifact(mo
     second = await orchestrator.prepare_frozen_plan("Frozen plan source task")
 
     assert planner.await_count == 2
+    assert planner.await_args.kwargs["max_subtasks"] == 3
     assert first.serialized_plan == second.serialized_plan
     assert first.plan_hash == second.plan_hash
     assert first.load_plan("Frozen plan source task").subtasks[1].dependencies == ["T1"]
@@ -699,6 +999,7 @@ async def test_orchestrator_partial_failure_reports_partial_failure():
     synthesis_json = "# Partial Synthesis Result\n\nT1 succeeded while T2 experienced issues."
 
     call_count = {"specialist": 0}
+    specialist_prompts = []
 
     async def mock_generate_content(model, contents, config=None):
         prompt_str = str(contents)
@@ -729,6 +1030,8 @@ async def test_orchestrator_partial_failure_reports_partial_failure():
             return _mock_llm_response(synthesis_json)
         else:
             call_count["specialist"] += 1
+            if "Execute your assigned task:" in prompt_str:
+                specialist_prompts.append(prompt_str)
             if call_count["specialist"] == 1:
                 return _mock_llm_response(specialist_1_json)
             else:
@@ -742,6 +1045,9 @@ async def test_orchestrator_partial_failure_reports_partial_failure():
 
     assert isinstance(result, MedhaResult)
     assert result.status == "PARTIAL_FAILURE"
+    assert result.final_answer.startswith(("# Partial Execution", "# Execution Stopped Safely"))
+    assert len(specialist_prompts) == 2
+    assert all("Multi-agent mixed outcome" in prompt for prompt in specialist_prompts)
     assert "specialist_subtask_failed" in result.execution_status_reasons
     failed_result = next(item for item in result.task_results if item["subtask_id"] == "T2")
     assert failed_result["status"] == TaskStatus.FAILED
@@ -750,8 +1056,8 @@ async def test_orchestrator_partial_failure_reports_partial_failure():
 
 
 @pytest.mark.asyncio
-async def test_normal_run_skips_adversarial_review_and_keeps_claims_unreviewed():
-    """Normal runs must not send reviewer calls and must label extracted claims unreviewed."""
+async def test_provider_quota_during_verification_preserves_results_and_unreviewed_claims():
+    """A reviewer quota failure must stop verification without losing specialist work."""
     mock_client = MagicMock()
 
     plan_json = """{
@@ -783,10 +1089,7 @@ async def test_normal_run_skips_adversarial_review_and_keeps_claims_unreviewed()
         prompt_str = str(contents)
         if "Produce a structured JSON plan" in prompt_str or "TaskPlan" in prompt_str:
             return _mock_llm_response(plan_json)
-        elif "Extract discrete" in prompt_str:
-            return _mock_llm_response('{"claims": ["Kafka cluster achieves 100,000 msgs/sec."], "assumptions": []}')
         elif "AUDIT" in prompt_str:
-            # This branch must remain unreachable for normal execution modes.
             raise LLMQuotaExhaustedError("Daily token quota limit exhausted on tokens per day (TPD): Limit 500,000 429")
         else:
             return _mock_llm_response(specialist_json)
@@ -798,25 +1101,66 @@ async def test_normal_run_skips_adversarial_review_and_keeps_claims_unreviewed()
     result = await orchestrator._run_legacy_orchestrated_task("Kafka pipeline task")
 
     assert isinstance(result, MedhaResult)
-    assert result.status == "SUCCESS"
-    assert "verification_interrupted_provider_quota" not in result.execution_status_reasons
+    assert result.status == "PARTIAL_FAILURE"
+    assert "verification_interrupted_provider_quota" in result.execution_status_reasons
     # Specialist deliverable must be preserved
     assert len(result.task_results) == 1
     assert "Kafka cluster with 12 partitions" in result.task_results[0]["output"]
     # Claims must be preserved
     assert len(result.claims) >= 1
-    # Claims are explicitly unreviewed because normal runs skip adversarial review.
+    # Claims are explicitly unreviewed because provider quota stopped the reviewer.
     for c in result.claims:
         assert c["status"] == "UNREVIEWED"
-        assert "disabled" in (c.get("reviewer_feedback") or "").lower()
+        assert "quota" in (c.get("reviewer_feedback") or "").lower()
     assert len(result.verification_report.get("unreviewed_claims", [])) >= 1
+    assert result.verification_report["support_rate"] is None
     assert result.final_answer is not None
     assert len(result.final_answer) > 50
+    assert result.final_answer.startswith("# Execution Stopped Safely")
+    # Planner, specialist, and reviewer are the only provider calls; synthesis is skipped.
+    assert mock_client.aio.models.generate_content.await_count == 3
     audit_prompts = [
         str(call.kwargs.get("contents", ""))
         for call in mock_client.aio.models.generate_content.await_args_list
     ]
-    assert not any("AUDIT" in prompt for prompt in audit_prompts)
+    assert any("AUDIT" in prompt for prompt in audit_prompts)
+
+
+@pytest.mark.asyncio
+async def test_synthesis_quota_failure_returns_partial_status(monkeypatch):
+    events = []
+    specialist_result = TaskResult(
+        subtask_id="T1",
+        agent_id="agent_T1",
+        role="Source Specialist",
+        status=TaskStatus.COMPLETED,
+        output="Preserved specialist output.",
+        claims=["A claim requiring review."],
+    )
+    _install_orchestrator_deliberation_stubs(
+        monkeypatch,
+        specialist_result,
+        lambda execution_id: _make_deliberation_report(execution_id),
+        events,
+    )
+
+    async def synthesize_with_quota_failure(self, **kwargs):
+        self.last_error = LLMQuotaExhaustedError("sensitive provider detail")
+        return "Safe deterministic fallback."
+
+    monkeypatch.setattr(
+        "agents.synthesizer_agent.SynthesizerAgent.synthesize",
+        synthesize_with_quota_failure,
+    )
+    result = await MedhaOrchestrator(
+        llm_client=GeminiClient(api_key="mock_key", client=MagicMock())
+    )._run_legacy_orchestrated_task("Synthesis interruption")
+
+    assert result.status == "PARTIAL_FAILURE"
+    assert "synthesis_interrupted_provider_quota" in result.execution_status_reasons
+    assert result.synthesis_audit["original_synthesis_unverified"] == "Safe deterministic fallback."
+    assert result.final_answer.startswith("# Execution Stopped Safely")
+    assert "sensitive provider detail" not in result.final_answer
 
 
 @pytest.mark.asyncio
@@ -1006,7 +1350,7 @@ async def test_deterministic_synthesis_labels_and_separates_unverified_content()
     assert "Rejected" in answer
     assert "Unverifiable" in answer
     assert "Unreviewed" in answer
-    assert "synthesis provider quota exhausted" in answer
+    assert "synthesis provider quota exhausted" not in answer
     assert "Verification interrupted; synthesis quota exhausted." in answer
 
 
@@ -1070,7 +1414,15 @@ async def test_synthesis_prompt_trims_long_deliverables_but_keeps_claims(monkeyp
     await SynthesizerAgent(llm_client=client).synthesize(
         task_description="Long task",
         specialist_results=[
-            {"role": f"Specialist {i}", "subtask_id": f"T{i}", "status": "COMPLETED", "output": "x" * 20000}
+            {
+                "role": f"Specialist {i}",
+                "subtask_id": f"T{i}",
+                "status": "COMPLETED",
+                "findings": [
+                    "Hard-constraint assessment: Budget cap: Provider B SATISFIED from the task's 12% premium."
+                ],
+                "output": "x" * 20000,
+            }
             for i in range(4)
         ],
         verification_report=report,
@@ -1080,7 +1432,14 @@ async def test_synthesis_prompt_trims_long_deliverables_but_keeps_claims(monkeyp
     kwargs = client.generate_text.await_args.kwargs
     assert len(kwargs["prompt"]) < 4 * 20000
     assert "This accepted claim must survive trimming." in kwargs["prompt"]
-    assert "deliverable truncated to fit the model context" in kwargs["prompt"]
+    assert "Unreviewed source narrative omitted" in kwargs["prompt"]
+    assert "Hard-constraint assessment:" in kwargs["prompt"]
+    assert "unverified comparison aids, not evidence" in kwargs["prompt"]
+    assert "UNKNOWN is not satisfied" in kwargs["system_instruction"]
+    assert "every explicit hard constraint" in kwargs["system_instruction"]
+    assert "scenario premises" in kwargs["system_instruction"]
+    assert "not described as independently verified" in kwargs["system_instruction"]
+    assert "x" * 1000 not in kwargs["prompt"]
 
 
 @pytest.mark.asyncio
@@ -1139,9 +1498,257 @@ async def test_deliberation_response_claim_is_registered_and_reviewed_independen
     )
     assert response_source["parent_claim_id"] == claim["claim_id"]
     assert claim["unverified_evidence_references"] == ["unverified-source"]
-    assert "claims_at_review" not in captured
-    assert captured["synthesis_kwargs"]["review_performed"] is False
+    assert len(captured["claims_at_review"]) == 1
+    assert captured["synthesis_kwargs"]["review_performed"] is True
     assert captured["synthesis_kwargs"]["deliberation_report"] is result.deliberation_report
+
+
+def test_review_context_includes_peer_objection_and_assessment():
+    from core.orchestrator import _format_deliberation_context
+    from models.deliberation_models import ChallengeAssessment
+
+    report = _make_deliberation_report("execution")
+    exchange = report.exchanges[0]
+    exchange.challenge_content = "The sample excluded peak load."
+    exchange.challenge_validation = ChallengeAssessment(
+        decision="VALID", reason="The objection identifies a sampling gap.",
+    )
+    exchange.assessment_context_omissions = ["ev1: content omitted due to assessment context limit."]
+    context = _format_deliberation_context(report)
+    assert "Peer objection (unverified): The sample excluded peak load." in context
+    assert "VALID; reason: The objection identifies a sampling gap." in context
+    assert "ev1: content omitted" in context
+    assert "NOT REGISTERED EVIDENCE" in context
+
+
+@pytest.mark.asyncio
+async def test_qualified_deliberation_proposal_is_independently_reviewed(monkeypatch):
+    original = "The system handles all workloads within the target latency."
+    proposal = "The system may handle some workloads within the target latency."
+    introduced = "The proposed design has not been benchmarked."
+    specialists = [
+        TaskResult(subtask_id="T1", agent_id="agent_T1", role="Source Specialist",
+                   status=TaskStatus.COMPLETED, output="Analysis", claims=[original]),
+        TaskResult(subtask_id="T2", agent_id="agent_T2", role="Target Specialist",
+                   status=TaskStatus.COMPLETED),
+    ]
+
+    def discussion(execution_id):
+        report = _make_deliberation_report(execution_id)
+        claim_ref = f"claim:{execution_id}:T1:0"
+        new_ref = f"claim:{execution_id}:T1:response:msg_response:0"
+        exchange = report.exchanges[0]
+        exchange.claim_reference = claim_ref
+        exchange.response_message_id = "msg_response"
+        exchange.challenge_content = "The original scope exceeds the evidence."
+        exchange.response_content = "The revised scope is limited to tested workloads."
+        exchange.initiator_agent_id = "agent_T2"
+        exchange.target_agent_id = "agent_T1"
+        exchange.introduced_claims = [introduced]
+        exchange.introduced_claim_references = [new_ref]
+        report.transcript = [DeliberationMessage(
+            message_id="msg_response", execution_id=execution_id, deliberation_id="discussion_1",
+            round_number=1, sequence=1, sender_agent_id="agent_T1", recipient_agent_id="agent_T2",
+            message_type=DeliberationMessageType.RESPONSE, related_claim_ids=[claim_ref],
+            content="The wording should be narrowed.", response_to_message_id="msg_request",
+            response_outcome=DeliberationResponseOutcome.QUALIFIED,
+        )]
+        report.discussion_outcomes = [DiscussionOutcome(
+            deliberation_id="discussion_1", trigger_ids=[report.triggers[0].trigger_id],
+            participant_ids=["agent_T1", "agent_T2"], claim_ids=[claim_ref],
+            status=DiscussionOutcomeStatus.PARTIALLY_RESOLVED, challenge_ids=["msg_request"],
+            response_ids=["msg_response"], new_claims=[introduced], new_claim_ids=[new_ref],
+            proposed_claim_changes=[ProposedClaimChange(
+                original_claim_id=claim_ref, original_text=original, proposed_text=proposal,
+            )],
+        )]
+        return report
+
+    events = []
+    _, captured = _install_orchestrator_deliberation_stubs(monkeypatch, specialists, discussion, events)
+    orchestrator = MedhaOrchestrator(llm_client=GeminiClient(api_key="mock_key", client=MagicMock()))
+    result = await orchestrator._run_legacy_orchestrated_task("Review a proposed clarification")
+    claims = {claim["claim_text"]: claim for claim in result.claims}
+    revised_claim = claims[proposal]
+    original_claim = claims[original]
+    assert set(claims) == {original, proposal, introduced}
+    assert original_claim["status"] == ClaimStatus.UNVERIFIABLE
+    assert original_claim["superseded_by_claim_id"] == revised_claim["claim_id"]
+    assert revised_claim["status"] == ClaimStatus.UNREVIEWED
+    assert claims[introduced]["status"] == ClaimStatus.UNREVIEWED
+    assert {claim.claim_text for claim in captured["claims_at_review"]} == {proposal, introduced}
+    assert "The original scope exceeds the evidence." in captured["review_kwargs"]["deliberation_context"]
+    assert "The revised scope is limited to tested workloads." in captured["review_kwargs"]["deliberation_context"]
+    outcome = result.deliberation_report.discussion_outcomes[0]
+    assert outcome.registered_claim_ids == [claims[original]["claim_id"]]
+    assert outcome.new_registered_claim_ids == [claims[introduced]["claim_id"]]
+    assert outcome.proposed_claim_changes[0].registered_claim_id == claims[original]["claim_id"]
+    assert outcome.proposed_claim_changes[0].revised_claim_id == revised_claim["claim_id"]
+    assert result.deliberation_report.transcript[0].registered_claim_ids == [claims[original]["claim_id"]]
+    assert result.verification_report["support_rate"] is None
+
+
+@pytest.mark.asyncio
+async def test_sequential_deliberation_revisions_review_only_latest_claim(monkeypatch):
+    original = "The service meets its latency target for all workloads."
+    first_revision = "The service meets its latency target for typical workloads."
+    second_revision = "The service meets its latency target for tested workloads."
+    specialists = [
+        TaskResult(subtask_id="T1", agent_id="agent_T1", role="Source Specialist",
+                   status=TaskStatus.COMPLETED, output="Analysis", claims=[original]),
+        TaskResult(subtask_id="T2", agent_id="agent_T2", role="Target Specialist",
+                   status=TaskStatus.COMPLETED),
+    ]
+
+    def discussion(execution_id):
+        report = _make_deliberation_report(execution_id)
+        claim_ref = f"claim:{execution_id}:T1:0"
+        first_exchange = report.exchanges[0]
+        first_exchange.claim_reference = claim_ref
+        first_exchange.response_message_id = "msg_response_1"
+        first_exchange.response_content = "The scope should be narrowed."
+        second_exchange = first_exchange.model_copy(deep=True, update={
+            "exchange_id": "exchange_second_revision",
+            "request_message_id": "msg_request_2",
+            "response_message_id": "msg_response_2",
+            "response_content": "The evidence only covers tested workloads.",
+        })
+        report.exchanges.append(second_exchange)
+        report.transcript = [
+            DeliberationMessage(
+                message_id="msg_response_1", execution_id=execution_id,
+                deliberation_id="discussion_1", round_number=1, sequence=1,
+                sender_agent_id="agent_T1", recipient_agent_id="agent_T2",
+                message_type=DeliberationMessageType.RESPONSE,
+                related_claim_ids=[claim_ref], content="Narrowed to typical workloads.",
+                response_to_message_id="msg_request",
+                response_outcome=DeliberationResponseOutcome.QUALIFIED,
+            ),
+            DeliberationMessage(
+                message_id="msg_response_2", execution_id=execution_id,
+                deliberation_id="discussion_1", round_number=2, sequence=2,
+                sender_agent_id="agent_T1", recipient_agent_id="agent_T2",
+                message_type=DeliberationMessageType.RESPONSE,
+                related_claim_ids=[claim_ref], content="Further narrowed to tested workloads.",
+                response_to_message_id="msg_request_2",
+                response_outcome=DeliberationResponseOutcome.CORRECTED,
+            ),
+        ]
+        report.discussion_outcomes = [
+            DiscussionOutcome(
+                deliberation_id="discussion_1", response_ids=["msg_response_1"],
+                proposed_claim_changes=[ProposedClaimChange(
+                    original_claim_id=claim_ref, original_text=original,
+                    proposed_text=first_revision,
+                )],
+            ),
+            DiscussionOutcome(
+                deliberation_id="discussion_1", response_ids=["msg_response_2"],
+                proposed_claim_changes=[ProposedClaimChange(
+                    original_claim_id=claim_ref, original_text=original,
+                    proposed_text=second_revision,
+                )],
+            ),
+        ]
+        return report
+
+    events = []
+    _, captured = _install_orchestrator_deliberation_stubs(
+        monkeypatch, specialists, discussion, events,
+    )
+    orchestrator = MedhaOrchestrator(
+        llm_client=GeminiClient(api_key="mock_key", client=MagicMock())
+    )
+
+    result = await orchestrator._run_legacy_orchestrated_task(
+        "Review sequential deliberation revisions"
+    )
+
+    claims = {claim["claim_text"]: claim for claim in result.claims}
+    original_claim = claims[original]
+    first_claim = claims[first_revision]
+    latest_claim = claims[second_revision]
+    assert original_claim["status"] == ClaimStatus.UNVERIFIABLE
+    assert original_claim["superseded_by_claim_id"] == first_claim["claim_id"]
+    assert first_claim["status"] == ClaimStatus.UNVERIFIABLE
+    assert first_claim["superseded_by_claim_id"] == latest_claim["claim_id"]
+    assert latest_claim["status"] == ClaimStatus.UNREVIEWED
+    assert {claim.claim_text for claim in captured["claims_at_review"]} == {second_revision}
+    assert [
+        proposal.revised_claim_id
+        for outcome in result.deliberation_report.discussion_outcomes
+        for proposal in outcome.proposed_claim_changes
+    ] == [first_claim["claim_id"], latest_claim["claim_id"]]
+
+
+@pytest.mark.asyncio
+async def test_revised_claim_survives_reviewer_quota_interruption(monkeypatch):
+    original = "The system meets the latency target for every workload."
+    corrected = "The system meets the latency target for the tested workload."
+    specialists = [
+        TaskResult(
+            subtask_id="T1", agent_id="agent_T1", role="Source Specialist",
+            status=TaskStatus.COMPLETED, output="Analysis", claims=[original],
+        ),
+        TaskResult(
+            subtask_id="T2", agent_id="agent_T2", role="Target Specialist",
+            status=TaskStatus.COMPLETED,
+        ),
+    ]
+
+    def discussion(execution_id):
+        report = _make_deliberation_report(execution_id)
+        claim_ref = f"claim:{execution_id}:T1:0"
+        exchange = report.exchanges[0]
+        exchange.claim_reference = claim_ref
+        exchange.response_message_id = "response_corrected"
+        report.transcript = [DeliberationMessage(
+            message_id="response_corrected",
+            execution_id=execution_id,
+            deliberation_id=exchange.exchange_id,
+            round_number=1,
+            sequence=1,
+            sender_agent_id="agent_T1",
+            recipient_agent_id="agent_T2",
+            message_type=DeliberationMessageType.RESPONSE,
+            related_claim_ids=[claim_ref],
+            content="The evidence only covers one tested workload.",
+            response_to_message_id="msg_request",
+            response_outcome=DeliberationResponseOutcome.CORRECTED,
+        )]
+        report.discussion_outcomes = [DiscussionOutcome(
+            deliberation_id=exchange.exchange_id,
+            claim_ids=[claim_ref],
+            response_ids=["response_corrected"],
+            proposed_claim_changes=[ProposedClaimChange(
+                original_claim_id=claim_ref,
+                original_text=original,
+                proposed_text=corrected,
+            )],
+        )]
+        return report
+
+    events = []
+    _, captured = _install_orchestrator_deliberation_stubs(
+        monkeypatch, specialists, discussion, events,
+    )
+
+    async def interrupt_review(self, *args, **kwargs):
+        captured["review_kwargs"] = kwargs
+        captured["claims_at_review"] = await kwargs["ledger"].get_all_claims(ClaimStatus.PENDING)
+        raise LLMQuotaExhaustedError("Daily quota exhausted.")
+
+    monkeypatch.setattr("core.orchestrator.AdversarialReviewer.review_claims", interrupt_review)
+    orchestrator = MedhaOrchestrator(llm_client=GeminiClient(api_key="mock_key", client=MagicMock()))
+    result = await orchestrator._run_legacy_orchestrated_task("Correct and review a claim")
+    claims = {claim["claim_text"]: claim for claim in result.claims}
+
+    assert result.status == "PARTIAL_FAILURE"
+    assert claims[original]["status"] == ClaimStatus.UNVERIFIABLE
+    assert claims[corrected]["status"] == ClaimStatus.UNREVIEWED
+    assert claims[original]["superseded_by_claim_id"] == claims[corrected]["claim_id"]
+    assert "provider quota is exhausted" in claims[corrected]["reviewer_feedback"]
+    assert [claim.claim_text for claim in captured["claims_at_review"]] == [corrected]
 
 
 @pytest.mark.asyncio
@@ -1320,10 +1927,17 @@ async def test_all_specialist_failure_skips_coordinator(monkeypatch):
 async def test_cancelled_specialist_execution_never_starts_deliberation(monkeypatch):
     events = []
     plan = TaskPlan(task="Cancelled task", subtasks=[SubTask(id="T1", role="Source", objective="Analyze")])
+    completed = TaskResult(
+        subtask_id="T1",
+        agent_id="agent_T1",
+        role="Source",
+        status=TaskStatus.COMPLETED,
+        output="Completed before cancellation.",
+    )
     monkeypatch.setattr("core.orchestrator.TaskPlanner.create_plan", AsyncMock(return_value=plan))
     monkeypatch.setattr(
         "core.orchestrator.ExecutionEngine.execute_plan",
-        AsyncMock(side_effect=asyncio.CancelledError()),
+        AsyncMock(side_effect=ExecutionCancelledError([completed])),
     )
     coordinator_calls = []
 
@@ -1336,10 +1950,56 @@ async def test_cancelled_specialist_execution_never_starts_deliberation(monkeypa
         llm_client=GeminiClient(api_key="mock_key", client=MagicMock())
     )
 
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(asyncio.CancelledError) as raised:
         await orchestrator._run_legacy_orchestrated_task("Cancelled task")
 
     assert coordinator_calls == []
+    assert raised.value.partial_result["status"] == "CANCELLED"
+    assert raised.value.partial_result["task_results"][0]["output"] == completed.output
+    assert raised.value.partial_result["workflow_state"] == "CANCELLED"
+
+
+@pytest.mark.asyncio
+async def test_repeated_cancellation_does_not_interrupt_partial_result_finalization(monkeypatch):
+    plan = TaskPlan(task="Repeated cancellation", subtasks=[SubTask(id="T1", role="Source", objective="Analyze")])
+    completed = TaskResult(
+        subtask_id="T1",
+        agent_id="agent_T1",
+        role="Source",
+        status=TaskStatus.COMPLETED,
+        output="Preserved before repeated cancellation.",
+    )
+    monkeypatch.setattr("core.orchestrator.TaskPlanner.create_plan", AsyncMock(return_value=plan))
+    monkeypatch.setattr(
+        "core.orchestrator.ExecutionEngine.execute_plan",
+        AsyncMock(side_effect=ExecutionCancelledError([completed])),
+    )
+    finalization_started = asyncio.Event()
+    continue_finalization = asyncio.Event()
+    original_get_all_claims = EvidenceLedger.get_all_claims
+
+    async def delayed_pending_claims(self, status=None):
+        if status == ClaimStatus.PENDING:
+            finalization_started.set()
+            await continue_finalization.wait()
+        return await original_get_all_claims(self, status=status)
+
+    monkeypatch.setattr(EvidenceLedger, "get_all_claims", delayed_pending_claims)
+    orchestrator = MedhaOrchestrator(
+        llm_client=GeminiClient(api_key="mock_key", client=MagicMock())
+    )
+    task = asyncio.create_task(
+        orchestrator._run_legacy_orchestrated_task("Repeated cancellation")
+    )
+
+    await asyncio.wait_for(finalization_started.wait(), timeout=1)
+    task.cancel()
+    continue_finalization.set()
+    with pytest.raises(asyncio.CancelledError) as raised:
+        await asyncio.wait_for(task, timeout=1)
+
+    assert raised.value.partial_result["status"] == "CANCELLED"
+    assert raised.value.partial_result["task_results"][0]["output"] == completed.output
 
 
 @pytest.mark.asyncio
@@ -1426,4 +2086,12 @@ async def test_incomplete_deliberation_preserves_specialist_results_and_report(
     assert result.deliberation_report.exchanges[0].response_message_id == "msg_response"
     assert any(stage["stage"] == "SYNTHESIZING" for stage in result.workflow_stages)
     assert result.workflow_stages[-1]["stage"] == "PARTIAL_FAILURE"
-    assert "Deliberation incomplete" in result.final_answer or events.index("deliberation") < events.index("synthesis")
+    if termination_reason in {
+        DeliberationTerminationReason.CALL_BUDGET_EXHAUSTED,
+        DeliberationTerminationReason.PROVIDER_FAILURE,
+        DeliberationTerminationReason.TIMEOUT,
+    }:
+        assert "synthesis" not in events
+        assert result.final_answer.startswith("# Execution Stopped Safely")
+    else:
+        assert events.index("deliberation") < events.index("synthesis")

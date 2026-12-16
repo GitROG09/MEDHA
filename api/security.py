@@ -32,6 +32,15 @@ def sanitize_payload(value: Any, max_length: int = 20_000) -> Any:
             key_text = str(key)
             if _SENSITIVE_KEYS.search(key_text):
                 sanitized[key_text] = "[REDACTED]" if item else item
+            elif key_text == "synthesis_audit" and isinstance(item, dict):
+                audit = {k: v for k, v in item.items() if k != "original_synthesis_unverified"}
+                if isinstance(audit.get("findings"), list):
+                    audit["findings"] = [
+                        {k: v for k, v in finding.items() if k != "text"}
+                        if isinstance(finding, dict) else finding
+                        for finding in audit["findings"]
+                    ]
+                sanitized[key_text] = sanitize_payload(audit, max_length=max_length)
             else:
                 sanitized[key_text] = sanitize_payload(item, max_length=max_length)
         return sanitized

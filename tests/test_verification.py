@@ -1,10 +1,15 @@
+import asyncio
 from unittest.mock import AsyncMock, MagicMock
 import pytest
+from pydantic import ValidationError
 
 from core.llm_client import GeminiClient
+from models.deliberation_models import DeliberationResponseOutcome
+from models.execution_policy import VerificationStrategy
 from models.schemas import ClaimKind, ClaimStatus, EvidenceSourceType, VerificationDecision
 from models.task_models import TaskResult
 from models.verification_models import Claim, Evidence, ReviewFeedback
+from agents.reviewer_agent import ReviewerOutputError
 from verification.adversarial_reviewer import AdversarialReviewer
 from verification.claim_extractor import ClaimExtractor
 from verification.claim_validator import ClaimValidator
@@ -22,6 +27,646 @@ def _mock_llm_response(text: str):
     usage.cached_content_token_count = 0
     resp.usage_metadata = usage
     return resp
+
+
+async def _accept_claim(ledger, claim_id):
+    feedback = ReviewFeedback(
+        claim_id=claim_id, decision=VerificationDecision.ACCEPT, reasoning="Fixture review.",
+    )
+    await ledger._record_independent_review(
+        feedback, ClaimStatus.SUPPORTED, feedback.reasoning, [], [], await ledger.get_claim(claim_id),
+    )
+
+
+@pytest.mark.asyncio
+async def test_deliberation_proposal_is_pending_and_execution_scoped():
+    ledger = EvidenceLedger(task_id="execution_a")
+    proposal = Claim(
+        claim_id="proposal_1", task_id="execution_a", originating_agent="agent_1",
+        claim_text="The sample excluded the peak workload.",
+    )
+    assert await ledger.register_claim_proposals_batch([proposal]) == ["proposal_1"]
+    stored = await ledger.get_claim("proposal_1")
+    assert stored.is_deliberation_proposal
+    assert stored.status == ClaimStatus.PENDING
+    other_execution = proposal.model_copy(update={"claim_id": "proposal_2", "task_id": "execution_b"})
+    with pytest.raises(ValueError, match="execution"):
+        await ledger.register_claim_proposals_batch([other_execution])
+    supported = proposal.model_copy(update={"claim_id": "proposal_3", "status": ClaimStatus.SUPPORTED})
+    with pytest.raises(ValueError, match="pending"):
+        await ledger.register_claim_proposals_batch([supported])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "expected_status", "revised"),
+    [
+        (DeliberationResponseOutcome.DEFENDED, ClaimStatus.PENDING, False),
+        (DeliberationResponseOutcome.QUALIFIED, ClaimStatus.UNVERIFIABLE, True),
+        (DeliberationResponseOutcome.CORRECTED, ClaimStatus.UNVERIFIABLE, True),
+        (DeliberationResponseOutcome.CONCEDED, ClaimStatus.PENDING, False),
+        (DeliberationResponseOutcome.WITHDRAWN, ClaimStatus.UNVERIFIABLE, False),
+        (DeliberationResponseOutcome.UNRESOLVED, ClaimStatus.PENDING, False),
+    ],
+)
+async def test_deliberation_outcomes_apply_safe_claim_lifecycle(
+    outcome, expected_status, revised,
+):
+    ledger = EvidenceLedger(task_id="execution")
+    claim = Claim(
+        claim_id="c", task_id="execution", claim_text="The system handles all workloads.",
+        originating_agent="owner", source_provenance=[{"agent_id": "owner"}],
+    )
+    await ledger.register_claim(claim)
+    evidence = Evidence(
+        evidence_id="ev1", source_reference="fixture", supporting_content="Fixture evidence.",
+        originating_agent="source",
+    )
+    await ledger.register_evidence(evidence)
+
+    revised_id = await ledger.apply_deliberation_outcome(
+        "c",
+        outcome=outcome,
+        response_id="response1",
+        exchange_id="exchange1",
+        response_text="The sample did not cover peak workloads.",
+        proposed_text=(
+            "The system handles the tested workloads."
+            if outcome in (DeliberationResponseOutcome.QUALIFIED, DeliberationResponseOutcome.CORRECTED)
+            else None
+        ),
+        evidence_references=["ev1"],
+    )
+    stored = await ledger.get_claim("c")
+    all_claims = await ledger.get_all_claims()
+
+    assert stored.status == expected_status
+    assert len(stored.verification_history) == 1
+    assert stored.verification_history[-1]["outcome"] == outcome.value
+    if revised:
+        revised_claim = await ledger.get_claim(revised_id)
+        assert revised_id != "c"
+        assert revised_claim.status == ClaimStatus.PENDING
+        assert revised_claim.claim_text == "The system handles the tested workloads."
+        assert revised_claim.evidence_references == ["ev1"]
+        assert revised_claim.source_provenance[-1]["parent_claim_id"] == "c"
+        assert stored.superseded_by_claim_id == revised_id
+        assert len(all_claims) == 2
+        assert (await ledger.get_all_claims(ClaimStatus.PENDING)) == [revised_claim]
+    else:
+        assert revised_id == "c"
+        assert len(all_claims) == 1
+        assert stored.withdrawn is (outcome == DeliberationResponseOutcome.WITHDRAWN)
+        if outcome in (DeliberationResponseOutcome.CONCEDED, DeliberationResponseOutcome.UNRESOLVED):
+            assert stored.uncertainty_notes
+
+
+@pytest.mark.asyncio
+async def test_deliberation_revision_is_idempotent_and_rejects_unknown_evidence():
+    ledger = EvidenceLedger(task_id="execution")
+    await ledger.register_claim(Claim(
+        claim_id="c", task_id="execution", claim_text="Original claim.", originating_agent="owner",
+    ))
+    with pytest.raises(ValueError, match="unregistered evidence"):
+        await ledger.apply_deliberation_outcome(
+            "c",
+            outcome=DeliberationResponseOutcome.CORRECTED,
+            response_id="invalid-response",
+            exchange_id="invalid-exchange",
+            response_text="A correction with an unknown citation.",
+            proposed_text="A corrected claim.",
+            evidence_references=["missing"],
+        )
+    assert len(await ledger.get_all_claims()) == 1
+    assert (await ledger.get_claim("c")).status == ClaimStatus.PENDING
+    assert not (await ledger.get_claim("c")).verification_history
+    kwargs = dict(
+        outcome=DeliberationResponseOutcome.CORRECTED,
+        response_id="response1",
+        exchange_id="exchange1",
+        response_text="The original wording overstated the result.",
+        proposed_text="The corrected claim.",
+    )
+    revision_id = await ledger.apply_deliberation_outcome("c", **kwargs)
+    repeated_id = await ledger.apply_deliberation_outcome("c", **kwargs)
+    assert repeated_id == revision_id
+    assert len(await ledger.get_all_claims()) == 2
+    assert len((await ledger.get_claim("c")).verification_history) == 1
+
+
+@pytest.mark.asyncio
+async def test_deliberation_outcome_does_not_establish_support_and_inactive_claim_cannot_be_accepted():
+    ledger = EvidenceLedger(task_id="execution")
+    await ledger.register_claim(Claim(
+        claim_id="c", task_id="execution", claim_text="Claim to withdraw.", originating_agent="owner",
+    ))
+    await ledger.apply_deliberation_outcome(
+        "c",
+        outcome=DeliberationResponseOutcome.WITHDRAWN,
+        response_id="response1",
+        exchange_id="exchange1",
+        response_text="I withdraw this assertion.",
+    )
+    with pytest.raises(ValueError, match="inactive claim"):
+        await ledger.update_claim_status("c", ClaimStatus.SUPPORTED)
+    assert (await ledger.get_claim("c")).status == ClaimStatus.UNVERIFIABLE
+
+
+@pytest.mark.asyncio
+async def test_withdrawn_and_superseded_claims_are_not_rendered_as_active_findings():
+    from agents.synthesizer_agent import SynthesizerAgent
+
+    ledger = EvidenceLedger(task_id="execution")
+    await ledger.register_claim(Claim(
+        claim_id="c", task_id="execution", claim_text="Original active assertion.",
+        originating_agent="owner",
+    ))
+    await ledger.apply_deliberation_outcome(
+        "c",
+        outcome=DeliberationResponseOutcome.WITHDRAWN,
+        response_id="response1",
+        exchange_id="exchange1",
+        response_text="I withdraw the assertion.",
+    )
+    report = await ledger.generate_report()
+    answer, _ = SynthesizerAgent.enforce_verification(
+        "Original active assertion is verified.",
+        report,
+        [],
+    )
+    verified_section = answer.split("## Verified findings", 1)[1].split(
+        "## Unverified assertions", 1,
+    )[0]
+    assert "Original active assertion." not in verified_section
+    assert "## Withdrawn or superseded claims" in answer
+    assert "[WITHDRAWN; c]" in answer
+
+
+@pytest.mark.asyncio
+async def test_only_fresh_independent_review_can_accept_a_revised_claim():
+    ledger = EvidenceLedger(task_id="execution")
+    await ledger.register_claim(Claim(
+        claim_id="c", task_id="execution", claim_text="Original claim.",
+        originating_agent="owner",
+    ))
+    revised_id = await ledger.apply_deliberation_outcome(
+        "c",
+        outcome=DeliberationResponseOutcome.QUALIFIED,
+        response_id="response1",
+        exchange_id="exchange1",
+        response_text="The claim should have a narrower scope.",
+        proposed_text="The claim applies to the tested case.",
+    )
+    revised = await ledger.get_claim(revised_id)
+    assert revised.status == ClaimStatus.PENDING
+    assert not revised.verification_history
+
+    await _accept_claim(ledger, revised_id)
+    report = await ledger.generate_report()
+    assert [claim.claim_id for claim in report.accepted_claims] == [revised_id]
+    assert (await ledger.get_claim("c")).status == ClaimStatus.UNVERIFIABLE
+
+
+@pytest.mark.asyncio
+async def test_defended_outcome_does_not_change_existing_review_status_or_claim_text():
+    ledger = EvidenceLedger(task_id="execution")
+    await ledger.register_claim(Claim(
+        claim_id="c", task_id="execution", claim_text="A defended claim.",
+        originating_agent="owner",
+    ))
+    await _accept_claim(ledger, "c")
+    await ledger.apply_deliberation_outcome(
+        "c",
+        outcome=DeliberationResponseOutcome.DEFENDED,
+        response_id="response1",
+        exchange_id="exchange1",
+        response_text="The claim is unchanged.",
+    )
+    stored = await ledger.get_claim("c")
+    assert stored.status == ClaimStatus.SUPPORTED
+    assert stored.claim_text == "A defended claim."
+    assert stored.verification_history[0]["review_id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ordinary_first", [True, False])
+async def test_proposal_duplicate_keeps_identity_and_requires_review(ordinary_first):
+    ledger = EvidenceLedger(task_id="execution_a")
+    ordinary = Claim(
+        claim_id="ordinary", task_id="execution_a", originating_agent="agent",
+        claim_text="A shared claim.",
+    )
+    proposal = Claim(
+        claim_id="proposal", task_id="execution_a", originating_agent="agent",
+        claim_text="A shared claim.",
+        source_provenance=[{"source_kind": "DELIBERATION_RESPONSE", "response_message_id": "response"}],
+    )
+    if ordinary_first:
+        canonical = await ledger.register_claim(ordinary)
+        ids = await ledger.register_claim_proposals_batch([proposal])
+    else:
+        ids = await ledger.register_claim_proposals_batch([proposal])
+        canonical = await ledger.register_claim(ordinary)
+    assert ids == [canonical]
+    assert await ledger.register_claim_proposals_batch([proposal]) == [canonical]
+    ordinary.status = ClaimStatus.SUPPORTED
+    stored = await ledger.get_claim(canonical)
+    assert stored.is_deliberation_proposal and stored.status == ClaimStatus.PENDING
+    assert any(source.get("response_message_id") == "response" for source in stored.source_provenance)
+    with pytest.raises(ValueError, match="independent"):
+        await ledger.update_claim_status(canonical, ClaimStatus.SUPPORTED)
+    assert not (await ledger.generate_report()).accepted_claims
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_status", [
+    ClaimStatus.SUPPORTED, ClaimStatus.REJECTED, ClaimStatus.UNVERIFIABLE,
+    ClaimStatus.UNREVIEWED, ClaimStatus.NEEDS_REVISION,
+])
+async def test_proposal_duplicate_reopens_review_and_preserves_history(old_status):
+    ledger = EvidenceLedger(task_id="execution_a")
+    ordinary = Claim(
+        claim_id="ordinary", task_id="execution_a", originating_agent="agent",
+        claim_text="A shared claim.",
+        status=ClaimStatus.PENDING if old_status == ClaimStatus.SUPPORTED else old_status,
+        verification_history=[{"review_id": "old_review"}],
+    )
+    await ledger.register_claim(ordinary)
+    if old_status == ClaimStatus.SUPPORTED:
+        await _accept_claim(ledger, "ordinary")
+        ordinary.status = old_status
+    proposal = Claim(
+        claim_id="proposal", task_id="execution_a", originating_agent="agent",
+        claim_text="A shared claim.",
+        source_provenance=[{"source_kind": "DELIBERATION_RESPONSE", "response_message_id": "new"}],
+    )
+    await ledger.register_claim_proposals_batch([proposal])
+    stored = await ledger.get_claim("ordinary")
+    assert stored.status == ClaimStatus.PENDING and stored.is_deliberation_proposal
+    assert stored.verification_history[0]["review_id"] == "old_review"
+    assert stored.verification_history[-1]["from_status"] == old_status
+    with pytest.raises(ValueError, match="status|independent"):
+        await ledger.register_claim(ordinary)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [
+    ClaimStatus.SUPPORTED, ClaimStatus.REJECTED, ClaimStatus.UNVERIFIABLE,
+    ClaimStatus.UNREVIEWED, ClaimStatus.PENDING,
+])
+async def test_repair_rejects_proposals_not_needing_revision(status):
+    ledger = EvidenceLedger(task_id="execution_a")
+    proposal = Claim(claim_id="p", task_id="execution_a", originating_agent="agent", claim_text="Original.")
+    await ledger.register_claim_proposals_batch([proposal])
+    if status == ClaimStatus.SUPPORTED:
+        with pytest.raises(ValueError, match="independent"):
+            await ledger.update_claim_status("p", status)
+        return
+    await ledger.update_claim_status("p", status)
+    with pytest.raises(ValueError, match="needing revision"):
+        await ledger.apply_repair("p", "Revised.", "", ClaimKind.FACTUAL_ASSERTION, [], [])
+
+
+@pytest.mark.asyncio
+async def test_repair_rejects_supported_new_proposal_without_mutation():
+    ledger = EvidenceLedger(task_id="execution_a")
+    await ledger.register_claim(Claim(
+        claim_id="parent", task_id="execution_a", originating_agent="agent",
+        claim_text="Original.", status=ClaimStatus.NEEDS_REVISION,
+    ))
+    proposal = Claim(
+        claim_id="p", task_id="execution_a", originating_agent="agent", claim_text="New.",
+        is_deliberation_proposal=True, status=ClaimStatus.SUPPORTED,
+    )
+    with pytest.raises(ValueError, match="unregistrable"):
+        await ledger.apply_repair("parent", "Revised.", "", ClaimKind.FACTUAL_ASSERTION, [proposal], [])
+    assert (await ledger.get_claim("parent")).claim_text == "Original."
+    assert await ledger.get_claim("p") is None
+
+
+@pytest.mark.asyncio
+async def test_repair_rejects_duplicate_new_claim_ids():
+    ledger = EvidenceLedger(task_id="execution_a")
+    await ledger.register_claim(Claim(
+        claim_id="parent", task_id="execution_a", originating_agent="agent",
+        claim_text="Original.", status=ClaimStatus.NEEDS_REVISION,
+    ))
+    claims = [
+        Claim(claim_id="duplicate", task_id="execution_a", originating_agent="agent", claim_text=text)
+        for text in ("First.", "Second.")
+    ]
+    with pytest.raises(ValueError, match="unregistrable"):
+        await ledger.apply_repair("parent", "Revised.", "", ClaimKind.FACTUAL_ASSERTION, claims, [])
+    assert (await ledger.get_claim("parent")).claim_text == "Original."
+    assert await ledger.get_claim("duplicate") is None
+
+
+@pytest.mark.asyncio
+async def test_repair_new_claim_rejects_foreign_evidence_atomically():
+    ledger = EvidenceLedger(task_id="execution")
+    await ledger.register_claim(Claim(
+        claim_id="parent", task_id="execution", originating_agent="author",
+        claim_text="Original.", status=ClaimStatus.NEEDS_REVISION,
+    ))
+    introduced = Claim(
+        claim_id="new", task_id="execution", originating_agent="author",
+        claim_text="New claim.", evidence_references=["foreign_evidence"],
+    )
+    with pytest.raises(ValueError, match="unregistered evidence"):
+        await ledger.apply_repair("parent", "Revised.", "", ClaimKind.FACTUAL_ASSERTION, [introduced], [])
+    assert (await ledger.get_claim("parent")).claim_text == "Original."
+    assert await ledger.get_claim("new") is None
+
+    await ledger.register_evidence(Evidence(
+        evidence_id="registered", source_reference="fixture", supporting_content="Evidence.",
+        originating_agent="source",
+    ))
+    introduced.evidence_references = ["registered"]
+    await ledger.apply_repair("parent", "Revised.", "", ClaimKind.FACTUAL_ASSERTION, [introduced], [])
+    assert [item.evidence_id for item in await ledger.get_evidence_for_claim("new")] == ["registered"]
+    assert "new" in (await ledger.get_all_evidence())[0].associated_claim_ids
+
+
+@pytest.mark.asyncio
+async def test_ordinary_claim_cannot_be_supported_through_public_ledger_apis():
+    ledger = EvidenceLedger()
+    claim = Claim(claim_id="c", claim_text="An ordinary claim.", originating_agent="author")
+    with pytest.raises(ValueError, match="independent"):
+        await ledger.register_claim(claim.model_copy(update={"status": ClaimStatus.SUPPORTED}))
+    with pytest.raises(ValueError, match="independent"):
+        await ledger.register_claims_batch([claim.model_copy(update={"status": ClaimStatus.SUPPORTED})])
+    await ledger.register_claim(claim)
+    with pytest.raises(ValueError, match="independent"):
+        await ledger.update_claim_status(
+            "c", ClaimStatus.SUPPORTED,
+            independent_review=ReviewFeedback(
+                claim_id="c", decision=VerificationDecision.ACCEPT, reasoning="Untrusted.",
+            ),
+        )
+    assert (await ledger.get_claim("c")).status == ClaimStatus.PENDING
+
+
+@pytest.mark.asyncio
+async def test_clear_resets_claim_and_evidence_indexes_and_evidence_is_isolated():
+    ledger = EvidenceLedger(task_id="execution_a")
+    for index in range(3):
+        claim = Claim(
+            claim_id=f"claim_{index}", task_id="execution_a", originating_agent="agent",
+            claim_text="Repeated claim.",
+        )
+        await ledger.register_claim_proposals_batch([claim])
+        evidence = Evidence(
+            evidence_id="evidence", source_reference="fixture", supporting_content="Original.",
+            originating_agent="agent", associated_claim_ids=[claim.claim_id],
+        )
+        await ledger.register_evidence(evidence)
+        evidence.supporting_content = "Changed by caller."
+        snapshot = (await ledger.get_evidence_for_claim(claim.claim_id))[0]
+        snapshot.supporting_content = "Changed by reader."
+        assert (await ledger.get_all_evidence())[0].supporting_content == "Original."
+        await ledger.clear()
+        assert not await ledger.get_all_claims()
+        assert not await ledger.get_all_evidence()
+
+
+@pytest.mark.asyncio
+async def test_registered_evidence_validates_external_provenance_and_source_identity():
+    ledger = EvidenceLedger(task_id="execution_a")
+    invalid = Evidence(
+        evidence_id="evidence", source_reference="unverified claim", supporting_content="A claim.",
+        originating_agent="agent", provenance_verified=True,
+    )
+    with pytest.raises(ValueError, match="traceable external"):
+        await ledger.register_evidence(invalid)
+    evidence = Evidence(
+        evidence_id="evidence", source_reference="fixture", supporting_content="Source content.",
+        source_type=EvidenceSourceType.TOOL_RETRIEVED, originating_agent="agent",
+        provenance_verified=True, metadata={"source_id": "doc", "chunk_id": "first"},
+    )
+    await ledger.register_evidence(evidence)
+    conflicting = evidence.model_copy(deep=True)
+    conflicting.metadata["chunk_id"] = "different"
+    with pytest.raises(ValueError, match="collision"):
+        await ledger.register_evidence(conflicting)
+
+
+@pytest.mark.asyncio
+async def test_proposal_reads_are_isolated_and_acceptance_requires_review(monkeypatch):
+    from types import SimpleNamespace
+    from config import settings
+    from agents.synthesizer_agent import SynthesizerAgent
+
+    monkeypatch.setattr(settings, "VERIFICATION_MODE", "general")
+    ledger = EvidenceLedger(task_id="execution_a")
+    proposal = Claim(
+        claim_id="proposal_1", task_id="execution_a", originating_agent="agent_1",
+        claim_text="Unit testing can detect regressions.",
+        source_provenance=[{"source_kind": "DELIBERATION_RESPONSE", "response_message_id": "response_1"}],
+    )
+    await ledger.register_claim_proposals_batch([proposal])
+    proposal.status = ClaimStatus.SUPPORTED
+    for snapshot in [await ledger.get_claim("proposal_1"), *(await ledger.get_all_claims())]:
+        snapshot.status = ClaimStatus.SUPPORTED
+    with pytest.raises(ValueError, match="independent"):
+        await ledger.update_claim_status("proposal_1", ClaimStatus.SUPPORTED)
+    with pytest.raises(ValueError, match="independent"):
+        await ledger.update_claim_status(
+            "proposal_1", ClaimStatus.SUPPORTED,
+            independent_review=ReviewFeedback(
+                claim_id="proposal_1", decision=VerificationDecision.ACCEPT, reasoning="Untrusted.",
+            ),
+        )
+    with pytest.raises(ValueError, match="pending"):
+        await ledger.register_claim(proposal)
+
+    report = await ledger.generate_report()
+    assert not report.accepted_claims
+    assert [claim.claim_id for claim in report.unreviewed_claims] == ["proposal_1"]
+    report.unreviewed_claims[0].status = ClaimStatus.SUPPORTED
+    assert (await ledger.get_claim("proposal_1")).status == ClaimStatus.PENDING
+    fallback = SynthesizerAgent._build_deterministic_fallback(
+        specialist_results=[], verification_report=await ledger.generate_report(),
+        unresolved_questions=[], partial_execution_notice=None, deliberation_report=None,
+        synthesis_error=RuntimeError("Synthetic synthesis failure."),
+    )
+    assert "Unit testing can detect regressions." in fallback
+    assert "UNREVIEWED" in fallback.upper()
+    synthesis_client = GeminiClient(api_key="mock-key", client=MagicMock())
+    synthesis_client.generate_text = AsyncMock(return_value="Synthetic synthesis.")
+    synthesizer = SynthesizerAgent(llm_client=synthesis_client)
+    await synthesizer.synthesize(
+        task_description="Assess testing", specialist_results=[],
+        verification_report=await ledger.generate_report(), unresolved_questions=[],
+    )
+    prompt = synthesis_client.generate_text.await_args.kwargs["prompt"]
+    accepted_section = prompt.split("- Accepted Claims", 1)[1].split("- Rejected Claims", 1)[0]
+    assert "Unit testing can detect regressions." not in accepted_section
+    assert "[UNREVIEWED]" in prompt and "Unit testing can detect regressions." in prompt
+
+    reviewer = AdversarialReviewer(llm_client=GeminiClient(api_key="mock-key", client=MagicMock()))
+    feedback = ReviewFeedback(
+        claim_id="proposal_1", decision=VerificationDecision.ACCEPT, reasoning="Well-established practice.",
+    )
+    reviewer.reviewer_agent.evaluate_claims_batch_outcome = AsyncMock(
+        return_value=SimpleNamespace(feedbacks=[feedback], error=None),
+    )
+    await reviewer.review_claims(ledger)
+    reviewed = await ledger.get_claim("proposal_1")
+    assert reviewed.status == ClaimStatus.SUPPORTED
+    assert reviewed.is_deliberation_proposal
+    assert reviewed.source_provenance[0]["response_message_id"] == "response_1"
+    assert reviewed.verification_history[-1]["review_id"] == feedback.review_id
+    assert [claim.claim_id for claim in (await ledger.generate_report()).accepted_claims] == ["proposal_1"]
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [
+    "assumption", "provenance", "evidence_register", "evidence_link", "limitation", "uncertainty",
+])
+async def test_reviewed_claim_reopens_on_material_changes(change):
+    ledger = EvidenceLedger(task_id="execution")
+    claim = Claim(
+        claim_id="c", task_id="execution", claim_text="A reviewed claim.",
+        originating_agent="author", source_provenance=[{"agent_id": "author"}],
+    )
+    await ledger.register_claim_proposals_batch([claim])
+    feedback = ReviewFeedback(claim_id="c", decision=VerificationDecision.ACCEPT, reasoning="Reviewed.")
+    await ledger._record_independent_review(
+        feedback, ClaimStatus.SUPPORTED, "Reviewed.", [], [], await ledger.get_claim("c"),
+    )
+    duplicate = Claim(
+        claim_id="duplicate", task_id="execution", claim_text="A reviewed claim.",
+        originating_agent="author", source_provenance=[{"agent_id": "author"}],
+    )
+    if change == "assumption":
+        duplicate.assumptions = ["A new assumption."]
+        await ledger.register_claim_proposals_batch([duplicate])
+    elif change == "provenance":
+        duplicate.source_provenance.append({"agent_id": "another_author"})
+        await ledger.register_claim_proposals_batch([duplicate])
+    elif change in {"limitation", "uncertainty"}:
+        setattr(duplicate, "limitations" if change == "limitation" else "uncertainty_notes",
+                ["The underlying test results were fabricated."])
+        await ledger.register_claim_proposals_batch([duplicate])
+    else:
+        evidence = Evidence(
+            evidence_id="e", source_reference="fixture", supporting_content="New evidence.",
+            originating_agent="source",
+        )
+        if change == "evidence_register":
+            await ledger.register_evidence(evidence, associated_claim_ids=["c"])
+        else:
+            await ledger.register_evidence(evidence)
+            await ledger.link_claim_to_evidence("c", "e")
+    stored = await ledger.get_claim("c")
+    assert stored.status == ClaimStatus.PENDING
+    assert stored.verification_history[-2]["review_id"] == feedback.review_id
+    assert stored.verification_history[-1]["from_status"] == ClaimStatus.SUPPORTED
+
+
+@pytest.mark.asyncio
+async def test_reviewed_claim_ignores_nonmaterial_updates_and_is_snapshot_isolated():
+    ledger = EvidenceLedger(task_id="execution")
+    claim = Claim(claim_id="c", task_id="execution", claim_text="Original.", originating_agent="author")
+    await ledger.register_claim(claim)
+    await _accept_claim(ledger, "c")
+    duplicate = claim.model_copy(deep=True)
+    duplicate.updated_at = "non-material metadata"
+    duplicate.source_provenance = [{
+        "agent_id": "author", "role": "", "subtask_id": "", "updated_at": "later",
+    }]
+    await ledger.register_claim(duplicate)
+    stored = await ledger.get_claim("c")
+    assert stored.status == ClaimStatus.SUPPORTED
+    stored.claim_text = "Changed outside ledger."
+    claim.claim_text = "Changed by original caller."
+    assert (await ledger.get_claim("c")).claim_text == "Original."
+    stored.status = ClaimStatus.PENDING
+    with pytest.raises(ValueError, match="collision"):
+        await ledger.register_claim(stored)
+    await ledger.update_claim_status("c", ClaimStatus.NEEDS_REVISION)
+    await ledger.apply_repair("c", "Revised.", "", ClaimKind.FACTUAL_ASSERTION, [], [])
+    revised = await ledger.get_claim("c")
+    assert revised.status == ClaimStatus.PENDING
+    assert revised.verification_history[-1]["original_claim_text"] == "Original."
+
+
+@pytest.mark.asyncio
+async def test_new_limitation_invalidates_an_inflight_review_snapshot():
+    from utils.retry import LLMClientError
+
+    ledger = EvidenceLedger(task_id="execution")
+    claim = Claim(claim_id="c", task_id="execution", claim_text="The test passed.", originating_agent="author")
+    await ledger.register_claim_proposals_batch([claim])
+    snapshot = await ledger.get_claim("c")
+    duplicate = claim.model_copy(update={"claim_id": "d", "limitations": ["The results were fabricated."]})
+    await ledger.register_claim_proposals_batch([duplicate])
+    feedback = ReviewFeedback(claim_id="c", decision=VerificationDecision.ACCEPT, reasoning="Reviewed.")
+    with pytest.raises(LLMClientError, match="changed during review"):
+        await ledger._record_independent_review(feedback, ClaimStatus.SUPPORTED, "Reviewed.", [], [], snapshot)
+    assert (await ledger.get_claim("c")).status == ClaimStatus.PENDING
+
+
+@pytest.mark.asyncio
+async def test_independent_review_can_record_new_uncertainty_without_rejecting_its_snapshot(monkeypatch):
+    from types import SimpleNamespace
+    from config import settings
+
+    monkeypatch.setattr(settings, "VERIFICATION_MODE", "general")
+    ledger = EvidenceLedger(task_id="execution")
+    await ledger.register_claim(Claim(
+        claim_id="c", task_id="execution", claim_text="Unit testing can detect regressions.",
+        originating_agent="author",
+    ))
+    feedback = ReviewFeedback(
+        claim_id="c", decision=VerificationDecision.ACCEPT, reasoning="Reviewed.",
+        uncertainty_notes=["Tests can miss defects."], limitations=["Not a guarantee."],
+    )
+    reviewer = AdversarialReviewer(llm_client=GeminiClient(api_key="mock-key", client=MagicMock()))
+    reviewer.reviewer_agent.evaluate_claims_batch_outcome = AsyncMock(
+        return_value=SimpleNamespace(feedbacks=[feedback], error=None),
+    )
+    await reviewer.review_claims(ledger)
+    claim = await ledger.get_claim("c")
+    assert claim.status == ClaimStatus.SUPPORTED
+    assert claim.uncertainty_notes == feedback.uncertainty_notes
+    assert claim.limitations == feedback.limitations
+
+
+@pytest.mark.asyncio
+async def test_review_cannot_accept_snapshot_after_new_evidence_arrives(monkeypatch):
+    from types import SimpleNamespace
+    from config import settings
+    from utils.retry import LLMClientError
+
+    monkeypatch.setattr(settings, "VERIFICATION_MODE", "general")
+    ledger = EvidenceLedger(task_id="execution")
+    await ledger.register_claim_proposals_batch([Claim(
+        claim_id="c", task_id="execution", claim_text="Unit testing can detect regressions.",
+        originating_agent="author",
+    )])
+    started, release = asyncio.Event(), asyncio.Event()
+    reviewer_agent = MagicMock(agent_id="reviewer", role="Reviewer")
+
+    async def evaluate(**kwargs):
+        started.set()
+        await release.wait()
+        return SimpleNamespace(feedbacks=[
+            ReviewFeedback(claim_id="c", decision=VerificationDecision.ACCEPT, reasoning="Reviewed.")
+        ], error=None)
+
+    reviewer_agent.evaluate_claims_batch_outcome = AsyncMock(side_effect=evaluate)
+    client = GeminiClient(api_key="mock-key", client=MagicMock())
+    reviewer = AdversarialReviewer(reviewer_agent=reviewer_agent, llm_client=client)
+    task = asyncio.create_task(reviewer.review_claims(ledger))
+    await started.wait()
+    await ledger.register_evidence(Evidence(
+        evidence_id="e", source_reference="fixture", supporting_content="Contrary context.",
+        originating_agent="source",
+    ), associated_claim_ids=["c"])
+    release.set()
+    with pytest.raises(LLMClientError, match="changed during review"):
+        await task
+    assert (await ledger.get_claim("c")).status == ClaimStatus.PENDING
 
 
 @pytest.mark.asyncio
@@ -43,6 +688,23 @@ async def test_claim_extractor_from_result():
     assert claims[0].originating_role == "Systems Architect"
     assert "10,000 writes/sec" in claims[0].claim_text
     assert claims[0].status == ClaimStatus.PENDING
+
+
+@pytest.mark.asyncio
+async def test_claim_extractor_generates_stable_ids_for_same_source_claims():
+    result = TaskResult(
+        subtask_id="T1",
+        agent_id="agent_1",
+        role="Systems Architect",
+        output="Architecture notes.",
+        claims=["A single source makes this assertion stable."],
+    )
+    extractor = ClaimExtractor(llm_client=MagicMock())
+
+    first = await extractor.extract_claims_from_result(result, task_id="execution_a")
+    second = await extractor.extract_claims_from_result(result, task_id="execution_b")
+
+    assert first[0].claim_id == second[0].claim_id
 
 
 @pytest.mark.asyncio
@@ -136,6 +798,63 @@ async def test_ledger_deduplicates_claims_and_merges_specialist_provenance():
 
 
 @pytest.mark.asyncio
+async def test_ledger_moves_unresolved_references_to_unverified_and_rejects_dangling_evidence():
+    ledger = EvidenceLedger(task_id="reference_validation")
+    claim = Claim(
+        claim_id="claim_reference",
+        claim_text="A claim with a cited but unregistered source.",
+        originating_agent="agent_1",
+        evidence_references=["missing_evidence"],
+        unverified_evidence_references=["https://example.invalid/report"],
+    )
+
+    await ledger.register_claim(claim)
+    registered = await ledger.get_claim("claim_reference")
+    assert registered.evidence_references == []
+    assert registered.unverified_evidence_references == [
+        "https://example.invalid/report",
+        "missing_evidence",
+    ]
+
+    with pytest.raises(ValueError, match="unregistered claim IDs"):
+        await ledger.register_evidence(
+            Evidence(
+                evidence_id="evidence_dangling",
+                source_reference="fixture",
+                supporting_content="Fixture evidence.",
+                originating_agent="agent_1",
+                associated_claim_ids=["claim_missing"],
+            )
+        )
+
+
+def test_record_ids_are_validated_and_external_labels_need_trusted_provenance():
+    with pytest.raises(ValidationError, match="Claim IDs"):
+        Claim(
+            claim_id="claim with spaces",
+            claim_text="A valid claim statement.",
+            originating_agent="agent_1",
+        )
+    with pytest.raises(ValidationError, match="stable evidence identifiers"):
+        Claim(
+            claim_id="claim_valid",
+            claim_text="A claim with an invalid reference.",
+            originating_agent="agent_1",
+            evidence_references=["https://example.invalid/source"],
+        )
+
+    spoofed = Evidence(
+        evidence_id="evidence_spoof",
+        source_type=EvidenceSourceType.TOOL_RETRIEVED,
+        source_reference="https://example.invalid/benchmark",
+        supporting_content="A claimed performance measurement.",
+        originating_agent="agent_1",
+    )
+    assert spoofed.externally_verifiable is False
+    assert spoofed.model_dump()["externally_verifiable"] is False
+
+
+@pytest.mark.asyncio
 async def test_evidence_ledger_lifecycle():
     """Verify registering, linking, and reporting on claims and evidence in EvidenceLedger."""
     ledger = EvidenceLedger(task_id="task_123")
@@ -164,7 +883,7 @@ async def test_evidence_ledger_lifecycle():
     assert linked_ev[0].evidence_id == "e1"
 
     # Update claim status
-    await ledger.update_claim_status("c1", ClaimStatus.SUPPORTED, reviewer_feedback="Verified via NIST standards")
+    await _accept_claim(ledger, "c1")
 
     # Generate report
     report = await ledger.generate_report()
@@ -172,6 +891,8 @@ async def test_evidence_ledger_lifecycle():
     assert len(report.accepted_claims) == 1
     # Defined formula: Supported / (Supported + Rejected + Needs Revision + Unverifiable) * 100
     assert report.support_rate == 100.0
+    assert report.reviewed_claim_count == 1
+    assert report.unreviewed_count == 0
 
 
 def test_claim_validator_flags_superlatives():
@@ -219,7 +940,12 @@ def test_unresolved_id_or_agent_url_is_not_external_evidence(reference):
         claim_text="We measured throughput of 20,000 requests per second.",
         originating_agent="agent_perf",
         claim_kind=ClaimKind.EMPIRICAL_RESULT,
-        evidence_references=[reference],
+        evidence_references=(
+            [reference] if "://" not in reference else []
+        ),
+        unverified_evidence_references=(
+            [] if "://" not in reference else [reference]
+        ),
     )
 
     is_valid, issues = ClaimValidator.validate_claim_structure(claim)
@@ -238,7 +964,12 @@ def test_unresolved_reference_or_agent_url_is_not_external_evidence(reference):
         claim_text="We measured throughput of 20,000 requests per second.",
         originating_agent="agent_perf",
         claim_kind=ClaimKind.EMPIRICAL_RESULT,
-        evidence_references=[reference],
+        evidence_references=(
+            [reference] if "://" not in reference else []
+        ),
+        unverified_evidence_references=(
+            [] if "://" not in reference else [reference]
+        ),
     )
 
     is_valid, issues = ClaimValidator.validate_claim_structure(claim)
@@ -376,7 +1107,7 @@ async def test_support_rate_calculation_reviewed_vs_unreviewed():
     for i in range(1, 14):
         cid = f"c{i}"
         await ledger.register_claim(Claim(claim_id=cid, claim_text=f"Valid claim {i}", originating_agent="a1"))
-        await ledger.update_claim_status(cid, ClaimStatus.SUPPORTED)
+        await _accept_claim(ledger, cid)
 
     # 2 pending (unreviewed) claims
     for i in range(14, 16):
@@ -396,6 +1127,7 @@ async def test_support_rate_calculation_reviewed_vs_unreviewed():
     report2 = await ledger.generate_report()
     # 13 supported / 14 reviewed * 100 = 92.9%
     assert report2.support_rate == 92.9
+    assert report2.reviewed_claim_count == 14
 
 
 @pytest.mark.asyncio
@@ -442,7 +1174,7 @@ async def test_batch_review_matches_cosmetically_altered_claim_ids_without_recov
 
 
 @pytest.mark.asyncio
-async def test_adversarial_reviewer_batch_audit_success():
+async def test_adversarial_reviewer_batch_audit_success(monkeypatch):
     """Verify AdversarialReviewer audits multiple claims in a single batch call."""
     mock_client = MagicMock()
     review_batch_json = """{
@@ -475,6 +1207,7 @@ async def test_adversarial_reviewer_batch_audit_success():
     }"""
     mock_client.aio.models.generate_content = AsyncMock(return_value=_mock_llm_response(review_batch_json))
     gemini_client = GeminiClient(api_key="mock_key", client=mock_client)
+    monkeypatch.setattr("verification.adversarial_reviewer.settings.VERIFICATION_MODE", "strict")
 
     ledger = EvidenceLedger(task_id="task_batch")
     c1 = Claim(claim_id="c1", claim_text="Cache-aside pattern improves read latency.", originating_agent="a1")
@@ -488,19 +1221,19 @@ async def test_adversarial_reviewer_batch_audit_success():
     assert len(feedback_list) == 2
     # Verify exact claim mapping
     assert feedback_list[0].claim_id == "c1"
-    assert feedback_list[0].decision == VerificationDecision.ACCEPT
+    assert feedback_list[0].decision == VerificationDecision.REQUEST_REVISION
     assert feedback_list[1].claim_id == "c2"
     assert feedback_list[1].decision == VerificationDecision.REJECT
 
     updated_c1 = await ledger.get_claim("c1")
-    assert updated_c1.status == ClaimStatus.SUPPORTED
+    assert updated_c1.status == ClaimStatus.NEEDS_REVISION
     updated_c2 = await ledger.get_claim("c2")
     assert updated_c2.status == ClaimStatus.REJECTED
 
 
 @pytest.mark.asyncio
 async def test_batch_reviewer_failure_never_accepts_claims():
-    """Verify that a malformed batch response or failure falls back safely and NEVER silently accepts claims."""
+    """Malformed reviews remain unreviewed instead of being counted as unverifiable."""
     mock_client = MagicMock()
     # Malformed response missing claim evaluations
     bad_batch_json = """{"reviews": []}"""
@@ -512,15 +1245,99 @@ async def test_batch_reviewer_failure_never_accepts_claims():
     await ledger.register_claim(c1)
 
     reviewer = AdversarialReviewer(llm_client=gemini_client, batch_size=5)
-    feedback_list = await reviewer.review_claims(ledger=ledger, task_context="Audit")
-
-    assert len(feedback_list) == 1
-    # Under failure, claim MUST NOT be ACCEPTED
-    assert feedback_list[0].decision != VerificationDecision.ACCEPT
-    assert feedback_list[0].decision in (VerificationDecision.UNVERIFIABLE, VerificationDecision.REQUEST_REVISION)
+    with pytest.raises(ReviewerOutputError):
+        await reviewer.review_claims(ledger=ledger, task_context="Audit")
 
     claim_in_ledger = await ledger.get_claim("c_unverified")
-    assert claim_in_ledger.status != ClaimStatus.SUPPORTED
+    assert claim_in_ledger.status == ClaimStatus.PENDING
+
+
+@pytest.mark.asyncio
+async def test_quota_interruption_preserves_completed_reviews_and_leaves_other_claims_unreviewed():
+    from utils.retry import LLMQuotaExhaustedError
+
+    mock_client = MagicMock()
+    mock_client.aio.models.generate_content = AsyncMock(
+        side_effect=[
+            _mock_llm_response(
+                '{"reviews":[{"claim_id":"c_first","decision":"REJECT",'
+                '"reasoning":"The claim conflicts with the supplied fixture."}]}'
+            ),
+            LLMQuotaExhaustedError("provider quota exhausted"),
+        ]
+    )
+    ledger = EvidenceLedger(task_id="partial_review")
+    await ledger.register_claim(
+        Claim(claim_id="c_first", claim_text="The first claim is contradicted.", originating_agent="a1")
+    )
+    await ledger.register_claim(
+        Claim(claim_id="c_second", claim_text="The second claim is still pending.", originating_agent="a2")
+    )
+    reviewer = AdversarialReviewer(
+        llm_client=GeminiClient(api_key="mock_key", client=mock_client),
+        batch_size=2,
+    )
+
+    with pytest.raises(LLMQuotaExhaustedError):
+        await reviewer.review_claims(ledger=ledger, task_context="Partial review test")
+
+    assert len(reviewer.completed_feedbacks) == 1
+    assert reviewer.completed_feedbacks[0].claim_id == "c_first"
+    assert (await ledger.get_claim("c_first")).status == ClaimStatus.REJECTED
+    assert (await ledger.get_claim("c_second")).status == ClaimStatus.PENDING
+    report = await ledger.generate_report(review_decisions=reviewer.completed_feedbacks)
+    assert report.reviewed_claim_count == 1
+    assert report.unreviewed_count == 1
+    assert report.support_rate == 0.0
+
+
+@pytest.mark.asyncio
+async def test_cancellation_preserves_completed_review_decisions():
+    mock_client = MagicMock()
+    mock_client.aio.models.generate_content = AsyncMock(
+        side_effect=[
+            _mock_llm_response(
+                '{"reviews":[{"claim_id":"c_first","decision":"REJECT",'
+                '"reasoning":"The claim conflicts with the supplied fixture."}]}'
+            ),
+            asyncio.CancelledError(),
+        ]
+    )
+    ledger = EvidenceLedger(task_id="cancelled_review")
+    await ledger.register_claim(
+        Claim(claim_id="c_first", claim_text="The first claim is contradicted.", originating_agent="a1")
+    )
+    await ledger.register_claim(
+        Claim(claim_id="c_second", claim_text="The second claim is still pending.", originating_agent="a2")
+    )
+    reviewer = AdversarialReviewer(
+        llm_client=GeminiClient(api_key="mock_key", client=mock_client),
+        batch_size=1,
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await reviewer.review_claims(ledger=ledger, task_context="Cancellation test")
+
+    assert len(reviewer.completed_feedbacks) == 1
+    assert (await ledger.get_claim("c_first")).status == ClaimStatus.REJECTED
+    assert (await ledger.get_claim("c_second")).status == ClaimStatus.PENDING
+
+
+@pytest.mark.parametrize(
+    ("strategy", "guidance"),
+    [
+        (VerificationStrategy.LIGHTWEIGHT_INDEPENDENT, "concise independent check"),
+        (VerificationStrategy.INDEPENDENT_CLAIM_REVIEW, "evidence relevance, sufficiency"),
+        (VerificationStrategy.ADVERSARIAL, "adversarial scrutiny"),
+    ],
+)
+def test_execution_modes_select_distinct_but_strict_review_depth(strategy, guidance):
+    from agents.reviewer_agent import reviewer_system_instruction
+
+    instruction = reviewer_system_instruction(strategy)
+
+    assert guidance in instruction
+    assert "Acceptance remains strict" in instruction
 
 
 @pytest.mark.asyncio
@@ -535,7 +1352,7 @@ async def test_unverifiable_vs_unreviewed_claims_in_support_rate():
     for i in range(1, 11):
         cid = f"supp_{i}"
         await ledger.register_claim(Claim(claim_id=cid, claim_text=f"Solid claim {i}", originating_agent="a1"))
-        await ledger.update_claim_status(cid, ClaimStatus.SUPPORTED)
+        await _accept_claim(ledger, cid)
 
     # 2 unverifiable claims (audited by reviewer, found to lack provable evidence)
     for i in range(1, 3):
@@ -564,7 +1381,8 @@ async def test_unverifiable_vs_unreviewed_claims_in_support_rate():
     assert report.support_rate == 83.3
     # Unsupported rate: (0 rejected + 2 unverifiable) / 12 reviewed = 16.7%
     assert report.unsupported_rate == 16.7
-    assert "10 of 12 reviewed claims supported (83.3%)" in report.summary_message
+    assert "10 of 12 reviewed claims were supported (83.3%)" in report.summary_message
+    assert "not factual accuracy" in report.summary_message
     assert "4 claim(s) unreviewed due to audit interruption" in report.summary_message
 
 
@@ -591,6 +1409,7 @@ def test_evidence_independence_internal_reasoning_vs_external_data():
     ev_benchmark = Evidence(
         evidence_id="ev_real_test",
         source_type=EvidenceSourceType.BENCHMARK_DATA,
+        provenance_verified=True,
         source_reference="load_test_results.json",
         supporting_content="Observed p99 latency of 1.2ms under 50k QPS load.",
         originating_agent="BenchmarkRunner",
@@ -708,6 +1527,7 @@ def test_uploaded_benchmark_report_qualifies_as_evidence():
     benchmark_artifact = Evidence(
         evidence_id="ev_upload_bench",
         source_type=EvidenceSourceType.USER_PROVIDED_ARTIFACT,
+        provenance_verified=True,
         artifact_type="benchmark_report",
         source_identifier="benchmarks/redis_load_2026.json",
         source_reference="Uploaded benchmark output file redis_load_2026.json",
@@ -764,6 +1584,7 @@ def test_traceable_tool_retrieved_source_qualifies():
     tool_evidence = Evidence(
         evidence_id="ev_tool_perf",
         source_type=EvidenceSourceType.TOOL_RETRIEVED,
+        provenance_verified=True,
         artifact_type="prometheus_query_result",
         source_identifier="tool://prometheus_query/lat_p99",
         source_reference="Prometheus metric query: histogram_quantile(0.99, rate(http_duration_bucket[5m]))",

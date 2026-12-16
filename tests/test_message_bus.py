@@ -255,6 +255,35 @@ def test_task_manager_dependency_resolution():
     assert "T3" in tm.results["T4"].error
 
 
+def test_task_manager_rejects_duplicate_ids_and_terminal_result_overwrites():
+    duplicate_plan = TaskPlan(
+        task="Duplicate IDs",
+        subtasks=[
+            SubTask(id="T1", role="First", objective="Run first"),
+            SubTask(id="T1", role="Second", objective="Run twice"),
+        ],
+    )
+    with pytest.raises(ValueError, match="duplicate subtask IDs"):
+        TaskManager(duplicate_plan)
+
+    manager = TaskManager(TaskPlan(
+        task="Immutable result",
+        subtasks=[SubTask(id="T1", role="Analyst", objective="Analyze")],
+    ))
+    completed = TaskResult(
+        subtask_id="T1", agent_id="agent_T1", role="Analyst",
+        status=TaskStatus.COMPLETED, output="Completed result",
+    )
+    manager.record_result(completed)
+    manager.record_result(completed.model_copy(deep=True))
+    with pytest.raises(RuntimeError, match="Cannot replace terminal result"):
+        manager.record_result(TaskResult(
+            subtask_id="T1", agent_id="scheduler", role="Analyst",
+            status=TaskStatus.FAILED, error="Late failure",
+        ))
+    assert manager.results["T1"].output == "Completed result"
+
+
 @pytest.mark.asyncio
 async def test_execution_engine_parallel_flow():
     """Verify ExecutionEngine executes subtasks and respects dependencies."""
@@ -764,8 +793,9 @@ async def test_execution_deadline_cancels_hung_worker_preserves_completed_and_bl
 
 
 @pytest.mark.asyncio
-async def test_parent_cancellation_cancels_workers_and_propagates_without_orphans():
-    started = asyncio.Event()
+async def test_parent_cancellation_preserves_completed_work_and_cancels_unfinished_without_orphans():
+    slow_started = asyncio.Event()
+    completed_started = asyncio.Event()
     cancelled = asyncio.Event()
     agents = []
 
@@ -781,7 +811,17 @@ async def test_parent_cancellation_cancels_workers_and_propagates_without_orphan
             self.status = status
 
         async def execute(self, context=None):
-            started.set()
+            if self.assigned_subtask_id == "T1":
+                completed_started.set()
+                return AgentResponse(
+                    agent_id=self.agent_id,
+                    role=self.role,
+                    task_id=self.task_id,
+                    subtask_id=self.assigned_subtask_id,
+                    content="Completed before cancellation.",
+                    status=AgentStatus.COMPLETED,
+                )
+            slow_started.set()
             try:
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
@@ -799,9 +839,13 @@ async def test_parent_cancellation_cancels_workers_and_propagates_without_orphan
     factory.list_agents.side_effect = lambda: list(agents)
     plan = TaskPlan(
         task="Parent cancellation",
-        subtasks=[SubTask(id="T1", role="Slow", objective="Wait")],
+        subtasks=[
+            SubTask(id="T1", role="Completed", objective="Finish promptly"),
+            SubTask(id="T2", role="Slow", objective="Wait"),
+            SubTask(id="T3", role="Dependent", objective="Wait for T1", dependencies=["T1"]),
+        ],
     )
-    engine = ExecutionEngine(timeout_seconds=10)
+    engine = ExecutionEngine(max_concurrency=2, timeout_seconds=10)
     execution = asyncio.create_task(
         engine.execute_plan(
             plan,
@@ -811,14 +855,21 @@ async def test_parent_cancellation_cancels_workers_and_propagates_without_orphan
             task_id="exec_cancel",
         )
     )
-    await started.wait()
+    await slow_started.wait()
+    await completed_started.wait()
     execution.cancel()
 
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(asyncio.CancelledError) as raised:
         await execution
 
     assert cancelled.is_set()
-    assert agents[0].status == AgentStatus.CANCELLED
+    outcomes = {result.subtask_id: result for result in raised.value.partial_results}
+    assert outcomes["T1"].status == TaskStatus.COMPLETED
+    assert outcomes["T1"].output == "Completed before cancellation."
+    assert outcomes["T2"].status == TaskStatus.CANCELLED
+    assert outcomes["T3"].status == TaskStatus.CANCELLED
+    assert next(agent for agent in agents if agent.assigned_subtask_id == "T2").status == AgentStatus.CANCELLED
+    assert all(agent.assigned_subtask_id != "T3" for agent in agents)
     assert not [
         task for task in asyncio.all_tasks()
         if task is not asyncio.current_task() and task.get_name().startswith("medha-subtask-")

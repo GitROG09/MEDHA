@@ -1,3 +1,4 @@
+import hashlib
 import re
 from dataclasses import dataclass
 from typing import Dict, List, Optional
@@ -8,7 +9,6 @@ from core.llm_client import BaseLLMClient, LLMClient
 from models.schemas import ClaimKind, ClaimStatus
 from models.task_models import TaskResult
 from models.verification_models import Claim
-from utils.helpers import generate_id
 from utils.logger import get_logger
 
 logger = get_logger("claim_extractor")
@@ -67,7 +67,7 @@ class ClaimExtractor:
                 if text_clean:
                     claims.append(
                         Claim(
-                            claim_id=generate_id("claim"),
+                            claim_id=_stable_claim_id(result, text_clean),
                             claim_text=text_clean,
                             originating_agent=result.agent_id,
                             originating_role=result.role,
@@ -109,7 +109,7 @@ class ClaimExtractor:
             for c_text in extracted.claims[:limit]:
                 claims.append(
                     Claim(
-                        claim_id=generate_id("claim"),
+                        claim_id=_stable_claim_id(result, c_text),
                         claim_text=c_text,
                         originating_agent=result.agent_id,
                         originating_role=result.role,
@@ -125,7 +125,7 @@ class ClaimExtractor:
         except Exception as e:
             logger.warning(
                 f"Structured claim extraction failed for [{result.subtask_id}] "
-                f"({type(e).__name__}: {e}); preserving {len(claims)} discovered claim(s)."
+                f"({type(e).__name__}); preserving {len(claims)} discovered claim(s)."
             )
             return ClaimExtractionOutcome(claims=claims, source="failed", error=e)
 
@@ -139,6 +139,18 @@ def _source_provenance(result: TaskResult) -> Dict[str, str]:
         "role": result.role,
         "subtask_id": result.subtask_id,
     }
+
+
+def _stable_claim_id(result: TaskResult, claim_text: str) -> str:
+    identity = "|".join(
+        (
+            result.subtask_id.strip().casefold(),
+            result.role.strip().casefold(),
+            " ".join(claim_text.split()).casefold(),
+        )
+    )
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
+    return f"claim_{digest}"
 
 
 _PERFORMANCE_TERMS = re.compile(

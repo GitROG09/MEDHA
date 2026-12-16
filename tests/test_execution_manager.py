@@ -23,19 +23,17 @@ def _result_payload(status="SUCCESS"):
     }
 
 
-def test_specialist_count_is_only_valid_for_combined_provider():
-    with pytest.raises(ValidationError, match="only supported by the combined provider"):
-        ExecutionSubmission(
-            task="Direct provider request",
-            provider="gemini",
-            max_specialists=2,
-        )
-    with pytest.raises(ValidationError, match="execution_mode is only supported by the combined provider"):
-        ExecutionSubmission(
-            task="Direct provider request",
-            provider="gemini",
-            execution_mode="lite",
-        )
+def test_execution_mode_and_specialist_count_are_valid_for_every_provider():
+    for provider in ("groq", "gemini", "groq_gemini"):
+        for mode in ("lite", "balanced", "full"):
+            submission = ExecutionSubmission(
+                task="Use multi-agent execution",
+                provider=provider,
+                max_specialists=2,
+                execution_mode=mode,
+            )
+            assert submission.execution_mode == mode
+            assert submission.max_specialists == 2
 
 
 @pytest.mark.asyncio
@@ -68,6 +66,46 @@ async def test_manager_delegates_to_orchestrator_and_retains_bounded_events(monk
 
 
 @pytest.mark.asyncio
+async def test_lite_default_specialist_limit_uses_mode_cap_not_global_cap(monkeypatch):
+    monkeypatch.setattr(settings, "MAX_SPECIALISTS_PER_EXECUTION", 3)
+    monkeypatch.setattr(settings, "MAX_CONCURRENT_AGENTS", 1)
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "configured-groq")
+    monkeypatch.setattr(settings, "GROQ_MODEL", "groq-model")
+    observed = {}
+    client = object()
+
+    class Orchestrator:
+        def __init__(self, **kwargs):
+            observed.update(kwargs)
+
+        async def run_task(self, **kwargs):
+            return SimpleNamespace(model_dump=lambda mode: _result_payload())
+
+    monkeypatch.setattr(
+        "core.llm_client.create_stage_clients",
+        lambda *args, **kwargs: SimpleNamespace(
+            planner_client=client,
+            specialist_client=client,
+            synthesizer_client=client,
+        ),
+    )
+    monkeypatch.setattr("core.orchestrator.MedhaOrchestrator", Orchestrator)
+    manager = WebExecutionManager()
+
+    accepted = await manager.submit(
+        ExecutionSubmission(
+            task="Use the Lite default",
+            provider="groq",
+            execution_mode="lite",
+        )
+    )
+    await manager._jobs[accepted["execution_id"]].task_handle
+
+    assert observed["max_specialists"] == 2
+    assert observed["max_concurrency"] == 1
+
+
+@pytest.mark.asyncio
 async def test_manager_cancels_running_execution_without_losing_terminal_state(monkeypatch):
     monkeypatch.setattr(settings, "MAX_CONCURRENT_AGENTS", 4)
     started = asyncio.Event()
@@ -88,6 +126,42 @@ async def test_manager_cancels_running_execution_without_losing_terminal_state(m
     details = await manager.get(accepted["execution_id"])
     assert details["status"] == "CANCELLED"
     assert any(event["event_type"] == "execution_cancelled" for event in details["events"])
+
+
+@pytest.mark.asyncio
+async def test_manager_retains_partial_result_attached_to_cancellation(monkeypatch):
+    monkeypatch.setattr(settings, "MAX_CONCURRENT_AGENTS", 4)
+    started = asyncio.Event()
+
+    class Orchestrator:
+        async def run_task(self, **kwargs):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError as cancellation:
+                cancellation.partial_result = {
+                    "execution_id": kwargs["execution_id"],
+                    "status": "CANCELLED",
+                    "final_answer": "Completed specialist output is retained.",
+                    "task_results": [{
+                        "subtask_id": "T1",
+                        "status": "COMPLETED",
+                        "output": "Completed before cancellation.",
+                    }],
+                }
+                raise
+
+    manager = WebExecutionManager(orchestrator_factory=lambda _: Orchestrator())
+    accepted = await manager.submit(ExecutionSubmission(task="Retain partial output"))
+    job = manager._jobs[accepted["execution_id"]]
+    worker = job.task_handle
+    await started.wait()
+    await manager.cancel(job.execution_id)
+    await asyncio.gather(worker, return_exceptions=True)
+
+    details = await manager.get(job.execution_id)
+    assert details["status"] == "CANCELLED"
+    assert details["task_results"][0]["output"] == "Completed before cancellation."
 
 
 def test_web_submission_does_not_accept_advanced_runtime_overrides():
@@ -176,7 +250,7 @@ async def test_orchestrator_and_manager_cancellation_event_is_deduplicated(monke
 
 @pytest.mark.parametrize("provider", ["groq", "gemini"])
 @pytest.mark.asyncio
-async def test_selected_provider_is_used_for_single_pass(monkeypatch, provider):
+async def test_selected_provider_is_used_for_all_multi_agent_stages(monkeypatch, provider):
     monkeypatch.setattr(settings, "MAX_CONCURRENT_AGENTS", 4)
     monkeypatch.setattr(settings, "GROQ_API_KEY", "configured-groq")
     monkeypatch.setattr(settings, "GROQ_MODEL", "groq-model")
@@ -212,7 +286,11 @@ async def test_selected_provider_is_used_for_single_pass(monkeypatch, provider):
     await job.task_handle
 
     assert observed["llm_client"] is clients[provider]
-    assert "planner_client" not in observed
+    assert observed["planner_client"] is clients[provider]
+    assert observed["specialist_client"] is clients[provider]
+    assert observed["synthesizer_client"] is clients[provider]
+    details = await manager.get(accepted["execution_id"])
+    assert details["execution_kind"] == "multi_agent"
 
 
 @pytest.mark.asyncio
@@ -239,14 +317,11 @@ async def test_combined_provider_uses_groq_planner_and_gemini_orchestration(monk
         def __init__(self, **kwargs):
             observed.update(kwargs)
 
-        async def _run_legacy_orchestrated_task(self, **kwargs):
+        async def run_task(self, **kwargs):
             observed["run_kwargs"] = kwargs
             payload = _result_payload()
             payload["execution_mode"] = "balanced"
             return SimpleNamespace(model_dump=lambda mode: payload)
-
-        async def run_task(self, **kwargs):
-            raise AssertionError("Combined provider must use the orchestrated path.")
 
     from core import llm_client, orchestrator
 
@@ -268,7 +343,8 @@ async def test_combined_provider_uses_groq_planner_and_gemini_orchestration(monk
     assert observed["llm_client"] is clients["gemini"]
     assert observed["specialist_client"] is clients["gemini"]
     assert observed["synthesizer_client"] is clients["groq"]
-    assert observed["max_concurrency"] == 3
+    assert observed["max_concurrency"] == 4
+    assert observed["max_specialists"] == 3
     assert observed["execution_mode"] == "balanced"
     assert clients["groq"].token_tracker is clients["gemini"].token_tracker
     assert observed["run_kwargs"]["execution_id"] == accepted["execution_id"]
@@ -319,30 +395,22 @@ async def test_combined_provider_requires_both_configurations(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_combined_provider_rejects_specialist_count_above_backend_limit(monkeypatch):
-    monkeypatch.setattr(settings, "MAX_CONCURRENT_AGENTS", 2)
-    manager = WebExecutionManager()
+    monkeypatch.setattr(settings, "MAX_SPECIALISTS_PER_EXECUTION", 2)
 
-    with pytest.raises(ValueError, match="exceeds the selected mode or backend limit"):
-        await manager.submit(
-            ExecutionSubmission(
-                task="Bound specialist count",
-                provider="groq_gemini",
-                max_specialists=3,
-            )
+    with pytest.raises(ValidationError, match="exceeds the selected execution mode limit"):
+        ExecutionSubmission(
+            task="Bound specialist count",
+            provider="groq_gemini",
+            max_specialists=3,
         )
 
 
 @pytest.mark.asyncio
 async def test_combined_provider_rejects_specialist_count_above_mode_limit(monkeypatch):
-    monkeypatch.setattr(settings, "MAX_CONCURRENT_AGENTS", 4)
-    manager = WebExecutionManager()
-
-    with pytest.raises(ValueError, match="selected mode or backend limit"):
-        await manager.submit(
-            ExecutionSubmission(
-                task="Respect Lite's specialist ceiling",
-                provider="groq_gemini",
-                max_specialists=3,
-                execution_mode="lite",
-            )
+    with pytest.raises(ValidationError, match="exceeds the selected execution mode limit"):
+        ExecutionSubmission(
+            task="Respect Lite's specialist ceiling",
+            provider="groq_gemini",
+            max_specialists=3,
+            execution_mode="lite",
         )

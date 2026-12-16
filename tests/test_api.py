@@ -16,11 +16,14 @@ def _result():
         "task": "Summarize the source",
         "status": "SUCCESS",
         "duration_seconds": 0.3,
-        "execution_mode": "single_pass",
+        "execution_mode": "balanced",
         "provider": "gemini",
         "model": "gemini-test",
         "request_count": 1,
         "retry_count": 0,
+        "provider_call_records": [
+            {"provider": "gemini", "retry_number": 0, "status": "SUCCEEDED"}
+        ],
         "final_answer": "# Summary\n\nActual mocked answer.",
         "task_plan": {
             "task": "Plan",
@@ -74,6 +77,7 @@ def _result():
 
 def _client(monkeypatch):
     monkeypatch.setattr(settings, "MAX_CONCURRENT_AGENTS", 4)
+    monkeypatch.setattr(settings, "MAX_SPECIALISTS_PER_EXECUTION", 3)
 
     class Orchestrator:
         async def run_task(self, **kwargs):
@@ -92,6 +96,22 @@ def _client(monkeypatch):
     return TestClient(app), manager
 
 
+def test_persisted_summary_retains_verification_report():
+    report = {"total_claims": 2, "unreviewed_count": 1}
+    summary = persisted_records._summary({
+        "execution_id": "exec_partial",
+        "status": "CANCELLED",
+        "metadata": {
+            "task_results": [{"subtask_id": "T1", "status": "COMPLETED"}],
+            "verification_report": report,
+        },
+    })
+
+    assert summary["status"] == "CANCELLED"
+    assert summary["task_results"] == [{"subtask_id": "T1", "status": "COMPLETED"}]
+    assert summary["verification_report"] == report
+
+
 def _wait_for_terminal(client, execution_id):
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline:
@@ -107,7 +127,12 @@ def test_execution_endpoints_and_sse_use_actual_manager_records(monkeypatch):
     with client:
         response = client.post(
             "/api/executions",
-            json={"task": "Summarize the source"},
+            json={
+                "task": "Summarize the source",
+                "provider": "gemini",
+                "execution_mode": "balanced",
+                "max_specialists": 2,
+            },
         )
         assert response.status_code == 202
         accepted = response.json()
@@ -124,8 +149,8 @@ def test_execution_endpoints_and_sse_use_actual_manager_records(monkeypatch):
         assert page["total"] == 1
         assert page["items"][0]["execution_id"] == execution_id
         assert page["items"][0]["token_usage"] is None
-        assert page["items"][0]["execution_kind"] == "single_pass"
-        assert page["items"][0]["specialist_count"] is None
+        assert page["items"][0]["execution_kind"] == "multi_agent"
+        assert page["items"][0]["specialist_count"] == 1
         assert page["items"][0]["provider"] == "gemini"
         assert page["items"][0]["request_count"] == 1
 
@@ -156,6 +181,8 @@ def test_health_and_settings_never_expose_provider_keys(monkeypatch):
     assert "gsk_test_secret" not in str(health)
     assert "gsk_test_secret" not in str(configuration)
     assert configuration["token_usage_available"] is True
+    assert configuration["max_specialists_per_execution"] == 3
+    assert configuration["max_concurrency"] == 4
     assert configuration["max_input_tokens_per_task"] > 0
     assert configuration["max_output_tokens_per_call"] > 0
 
@@ -246,6 +273,60 @@ def test_persisted_baseline_is_labeled_and_specialist_count_is_unavailable(monke
 
     assert items[0]["execution_kind"] == "baseline"
     assert items[0]["specialist_count"] is None
+
+
+def test_persisted_execution_keeps_raw_audit_private(monkeypatch, tmp_path):
+    record = {
+        "execution_id": "exec_audit",
+        "task_description": "A task",
+        "status": "SUCCESS",
+        "metadata": {"synthesis_audit": {
+            "original_synthesis_unverified": "Unvalidated assertion.",
+            "findings": [{"text": "Unvalidated assertion.", "classification": "unmapped"}],
+        }},
+    }
+    path = tmp_path / "execution_exec_audit.json"
+    path.write_text(__import__("json").dumps(record), encoding="utf-8")
+    monkeypatch.setattr(persisted_records, "LOGS_DIR", tmp_path)
+    result = persisted_records.find_persisted_execution("exec_audit")
+    assert result["synthesis_audit"]["findings"] == [{"classification": "unmapped"}]
+    assert "original_synthesis_unverified" not in result["synthesis_audit"]
+    assert "Unvalidated assertion." in path.read_text(encoding="utf-8")
+
+
+def test_persisted_cancelled_execution_retains_sanitized_partial_results(monkeypatch, tmp_path):
+    record = {
+        "execution_id": "exec_cancelled_partial",
+        "task_description": "A cancelled task",
+        "status": "CANCELLED",
+        "metadata": {
+            "final_answer": "Execution cancelled; partial output is unverified.",
+            "task_results": [{
+                "subtask_id": "T1",
+                "status": "COMPLETED",
+                "output": "Completed result with gsk_123456789012345678901234.",
+            }],
+            "verification_report": {
+                "total_claims": 1,
+                "unreviewed_count": 1,
+            },
+        },
+    }
+    (tmp_path / "execution_exec_cancelled_partial.json").write_text(
+        __import__("json").dumps(record),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(persisted_records, "LOGS_DIR", tmp_path)
+
+    result = persisted_records.find_persisted_execution("exec_cancelled_partial")
+
+    assert result["status"] == "CANCELLED"
+    assert result["task_results"][0]["output"] == "Completed result with [REDACTED]."
+    assert result["verification_report"] == {
+        "total_claims": 1,
+        "unreviewed_count": 1,
+    }
+    assert "task_results" not in result["unavailable_fields"]
 
 
 def test_persisted_status_route_returns_only_available_fields(monkeypatch, tmp_path):

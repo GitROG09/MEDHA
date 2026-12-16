@@ -19,6 +19,9 @@ class TaskManager:
         self.task_id = task_id
         self.plan = plan
         self.honor_dependencies = honor_dependencies
+        subtask_ids = [subtask.id for subtask in plan.subtasks]
+        if len(subtask_ids) != len(set(subtask_ids)):
+            raise ValueError("Task plan contains duplicate subtask IDs.")
         self.subtasks: Dict[str, SubTask] = {s.id: s.model_copy() for s in plan.subtasks}
         self.results: Dict[str, TaskResult] = {}
         self.completed_subtask_ids: Set[str] = set()
@@ -118,16 +121,48 @@ class TaskManager:
 
     def mark_in_progress(self, subtask_id: str) -> None:
         """Mark a subtask as currently executing."""
-        if subtask_id in self.subtasks:
-            self.subtasks[subtask_id].status = TaskStatus.IN_PROGRESS
+        subtask = self.subtasks.get(subtask_id)
+        if subtask is None:
+            raise ValueError(f"Unknown subtask ID: {subtask_id}.")
+        if subtask.status != TaskStatus.PENDING:
+            raise RuntimeError(
+                f"Cannot start subtask {subtask_id} from {subtask.status}."
+            )
+        subtask.status = TaskStatus.IN_PROGRESS
 
     def record_result(self, result: TaskResult) -> None:
         """Store the execution result of a subtask and update lifecycle state."""
         subtask_id = result.subtask_id
+        if subtask_id not in self.subtasks:
+            raise ValueError(f"Cannot record a result for unknown subtask {subtask_id}.")
+        existing = self.results.get(subtask_id)
+        terminal_statuses = {
+            TaskStatus.COMPLETED,
+            TaskStatus.FAILED,
+            TaskStatus.BLOCKED,
+            TaskStatus.TIMED_OUT,
+            TaskStatus.CANCELLED,
+        }
+        if result.status not in terminal_statuses:
+            raise ValueError(f"Result for subtask {subtask_id} must have a terminal status.")
+        if existing is not None and existing.status in terminal_statuses:
+            if existing == result:
+                return
+            raise RuntimeError(
+                f"Cannot replace terminal result for subtask {subtask_id} "
+                f"({existing.status})."
+            )
+        if self.subtasks[subtask_id].status not in {
+            TaskStatus.PENDING,
+            TaskStatus.IN_PROGRESS,
+        }:
+            raise RuntimeError(
+                f"Cannot record a result for subtask {subtask_id} "
+                f"from {self.subtasks[subtask_id].status}."
+            )
         self.results[subtask_id] = result
 
-        if subtask_id in self.subtasks:
-            self.subtasks[subtask_id].status = result.status
+        self.subtasks[subtask_id].status = result.status
 
         if result.status == TaskStatus.COMPLETED:
             self.completed_subtask_ids.add(subtask_id)
@@ -137,6 +172,23 @@ class TaskManager:
             logger.error(f"Subtask [{subtask_id}] marked {result.status} ({result.error}).")
         elif result.status == TaskStatus.BLOCKED:
             logger.warning(f"Subtask [{subtask_id}] marked BLOCKED ({result.error}).")
+
+    def cancel_unfinished_subtasks(self, reason: str) -> List[TaskResult]:
+        """Mark every unstarted or active subtask cancelled while preserving terminal results."""
+        cancelled = []
+        for subtask in self.subtasks.values():
+            if subtask.status not in {TaskStatus.PENDING, TaskStatus.IN_PROGRESS}:
+                continue
+            result = TaskResult(
+                subtask_id=subtask.id,
+                agent_id="scheduler",
+                role=subtask.role,
+                status=TaskStatus.CANCELLED,
+                error=f"Execution cancelled [subtask {subtask.id}]: {reason}",
+            )
+            self.record_result(result)
+            cancelled.append(result)
+        return cancelled
 
     def get_upstream_results(self, subtask_id: str) -> List[Dict[str, Any]]:
         """Get the outputs of all dependencies that completed before this subtask."""

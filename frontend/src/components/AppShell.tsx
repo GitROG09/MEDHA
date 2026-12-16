@@ -72,11 +72,11 @@ export default function AppShell() {
   const title = location.pathname.startsWith("/executions/")
     ? "Execution detail"
     : pageNames[location.pathname] ?? "MEDHA workspace";
-  const configuredProviders = systemSettings?.providers.filter((provider) => provider.configured) ?? [];
+  const configuredProviders = systemSettings?.providers.filter((provider) => provider.ready) ?? [];
   const providerLabel = systemSettings
     ? configuredProviders.length
       ? configuredProviders.map((provider) => provider.id.toUpperCase()).join(" + ")
-      : "No provider configured"
+      : "No zero-cost-ready provider"
     : "Provider state unavailable";
 
   return (
@@ -130,10 +130,10 @@ export default function AppShell() {
               {backendConnected === true ? <Wifi size={15} /> : backendConnected === false ? <WifiOff size={15} /> : <Activity size={15} />}
               {backendConnected === true ? "API connected" : backendConnected === false ? "API unavailable" : "Checking API"}
             </span>
-            <span className="provider-state" title="Provider configuration only; no live health check is performed.">
+            <span className="provider-state" title="Zero-cost policy readiness only; provider billing status and live health are not verified.">
               <span className={`provider-dot ${configuredProviders.length ? "configured" : "missing"}`} />
               {providerLabel}
-              <CircleHelp size={13} aria-label="Configuration is not a provider health check" />
+              <CircleHelp size={13} aria-label="Readiness is not a provider billing or health check" />
             </span>
           </div>
         </header>

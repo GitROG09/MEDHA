@@ -23,10 +23,11 @@ mcp = MCPServer(
     name="MEDHA-MultiAgent-Server",
     version="1.0.0",
     instructions=(
-        "MEDHA is a single-pass LLM execution system. "
+        "MEDHA provides bounded multi-agent execution with independent claim review. "
         "Use start_medha_task for background execution, "
         "get_execution_status to monitor jobs, "
-        "get_execution_result to retrieve results."
+        "get_execution_result to retrieve results, and get_verification_report "
+        "to inspect verification state. run_baseline is a separate single-agent diagnostic path."
     ),
 )
 
@@ -61,8 +62,9 @@ async def get_execution_result(job_id: str) -> str:
     return json.dumps(result, indent=2)
 
 
+@mcp.tool()
 async def get_verification_report(execution_id: str) -> str:
-    """Legacy compatibility helper; single-pass runs do not produce verification reports."""
+    """Return verification status and available details for a retained execution or job."""
     result = await get_verification_report_impl(execution_id=execution_id)
     return json.dumps(result, indent=2)
 

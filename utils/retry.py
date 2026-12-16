@@ -130,6 +130,21 @@ class LLMBudgetExceededError(LLMError):
         super().__init__(message, status_code=status_code, retryable=False)
 
 
+class LLMCostPolicyError(LLMError):
+    """A provider request was blocked by the local zero-cost policy."""
+
+    def __init__(self, message: str, reason: str):
+        super().__init__(message, status_code=403, retryable=False)
+        self.reason = reason
+
+
+class LLMQuotaStateUnknownError(LLMError):
+    """The provider reported a limit but its quota window could not be determined."""
+
+    def __init__(self, message: str, status_code: int = 429):
+        super().__init__(message, status_code=status_code, retryable=False)
+
+
 class LLMTokenBudgetExceededError(LLMBudgetExceededError):
     """The local application token estimate exceeds its configured task or per-call budget."""
 
@@ -153,6 +168,36 @@ class LLMTimeoutError(LLMError):
 
     def __init__(self, message: str):
         super().__init__(message, status_code=408, retryable=True)
+
+
+class LLMNetworkError(LLMServerError):
+    """A network failure prevented a provider response."""
+
+    def __init__(self, message: str):
+        super().__init__(message, status_code=503)
+
+
+def user_safe_error_message(error: Exception) -> str:
+    """Map provider failures to user-facing text without exposing response payloads."""
+    if isinstance(error, LLMCostPolicyError):
+        return error.message
+    if isinstance(error, LLMBudgetExceededError):
+        return error.message
+    if isinstance(error, LLMQuotaExhaustedError):
+        return "The selected provider quota is exhausted."
+    if isinstance(error, LLMQuotaStateUnknownError):
+        return "The provider's quota state is unknown; execution stopped safely."
+    if isinstance(error, LLMRateLimitError):
+        return "The provider is rate-limiting requests; bounded retries were applied and execution stopped safely."
+    if isinstance(error, LLMAuthError):
+        return "The selected provider rejected authentication; execution stopped safely."
+    if isinstance(error, LLMTimeoutError):
+        return "The provider request timed out; execution stopped safely."
+    if isinstance(error, LLMNetworkError):
+        return "The provider could not be reached; execution stopped safely."
+    if isinstance(error, LLMServerError):
+        return "The provider remained temporarily unavailable after bounded retries; execution stopped safely."
+    return "The provider request failed; execution stopped safely."
 
 
 def extract_status_code(exc: Exception) -> Optional[int]:
@@ -261,7 +306,7 @@ def classify_error(exc: Exception) -> Tuple[bool, LLMError]:
         or "connection reset" in lower_text
         or "connection aborted" in lower_text
     ):
-        return True, LLMServerError(f"Network connection error (retryable): {exc}", status_code=503)
+        return True, LLMNetworkError(f"Network connection error (retryable): {exc}")
 
     # A single request above the provider's per-minute cap can never succeed, so retrying wastes budget.
     if extract_status_code(exc) == 413 or "request too large" in lower_text:
@@ -307,7 +352,16 @@ def classify_error(exc: Exception) -> Tuple[bool, LLMError]:
         return False, LLMClientError(f"Invalid request (400): {msg}", status_code=400)
 
     # 5. Check for transient rate limit (RETRYABLE)
-    if code == 429 or "rate limit" in lower_msg or "rate_limit" in lower_msg or "too many requests" in lower_msg or "tpm" in lower_msg or "rpm" in lower_msg or "resource exhausted" in lower_msg:
+    if code == 429 and not any(
+        marker in lower_msg
+        for marker in ("rate limit", "rate_limit", "too many requests", "tpm", "rpm")
+    ):
+        return False, LLMQuotaStateUnknownError(
+            f"Provider returned HTTP 429 with an unknown quota state: {msg}",
+            status_code=429,
+        )
+
+    if code == 429 or "rate limit" in lower_msg or "rate_limit" in lower_msg or "too many requests" in lower_msg or "tpm" in lower_msg or "rpm" in lower_msg:
         return True, LLMRateLimitError(
             f"Transient rate limit (429): {msg}",
             status_code=429,
@@ -357,7 +411,8 @@ async def execute_with_retry(
             if not is_retryable or attempt > max_retries:
                 logger.error(
                     f"Execution failed (attempt {attempt}/{max_retries + 1}, "
-                    f"retryable={is_retryable}): {classified_err}"
+                    f"retryable={is_retryable}, error={type(classified_err).__name__}, "
+                    f"status={classified_err.status_code})"
                 )
                 raise classified_err from exc
 
@@ -372,7 +427,7 @@ async def execute_with_retry(
 
             logger.warning(
                 f"Retryable error on attempt {attempt}/{max_retries + 1} "
-                f"({classified_err.__class__.__name__}: {classified_err}). "
+                f"({classified_err.__class__.__name__}, status={classified_err.status_code}). "
                 f"Backing off for {delay:.2f}s..."
             )
             await asyncio.sleep(delay)

@@ -1,9 +1,11 @@
 import time
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 
 from agents.base_agent import BaseAgent
 from models.agent_models import AgentConfig, AgentResponse
+from models.execution_policy import VerificationStrategy
 from models.schemas import AgentStatus, VerificationDecision
 from models.verification_models import (
     BatchReviewSchema,
@@ -14,7 +16,11 @@ from models.verification_models import (
 )
 from utils.helpers import parse_json_safely
 from utils.logger import get_logger
-from utils.retry import LLMBudgetExceededError, LLMQuotaExhaustedError
+from utils.retry import (
+    LLMClientError,
+    LLMError,
+    LLMStructuredOutputError,
+)
 
 logger = get_logger("reviewer_agent")
 
@@ -75,12 +81,43 @@ def _normalize_claim_id(claim_id: str) -> str:
     return value.removeprefix("claim_")
 
 
-def reviewer_system_instruction() -> str:
+def reviewer_system_instruction(
+    strategy: VerificationStrategy = VerificationStrategy.ADVERSARIAL,
+) -> str:
     from config import settings
 
+    strategy_guidance = {
+        VerificationStrategy.LIGHTWEIGHT_INDEPENDENT: (
+            "\n\nREVIEW DEPTH: Perform a concise independent check for direct evidence gaps, "
+            "basic contradictions, and whether the claim exceeds its evidence. Acceptance remains strict."
+        ),
+        VerificationStrategy.INDEPENDENT_CLAIM_REVIEW: (
+            "\n\nREVIEW DEPTH: Assess each claim independently for evidence relevance, sufficiency, "
+            "contradictory sources, and uncertainty. Acceptance remains strict."
+        ),
+        VerificationStrategy.ADVERSARIAL: (
+            "\n\nREVIEW DEPTH: Apply adversarial scrutiny to source quality, contradictions, hidden assumptions, "
+            "evidence gaps, uncertainty, and any overstatement beyond what the evidence establishes. "
+            "Acceptance remains strict."
+        ),
+    }[strategy]
+    instruction = REVIEWER_SYSTEM_INSTRUCTION + strategy_guidance
     if settings.VERIFICATION_MODE == "general":
-        return REVIEWER_SYSTEM_INSTRUCTION + GENERAL_KNOWLEDGE_ADDENDUM
-    return REVIEWER_SYSTEM_INSTRUCTION
+        return instruction + GENERAL_KNOWLEDGE_ADDENDUM
+    return instruction
+
+
+class ReviewerOutputError(LLMClientError):
+    """Reviewer output could not be validated after bounded recovery."""
+
+    def __init__(self):
+        super().__init__("The reviewer returned invalid or incomplete verification output.")
+
+
+@dataclass
+class ReviewerBatchOutcome:
+    feedbacks: List[ReviewFeedback]
+    error: Optional[Exception] = None
 
 
 class ReviewerAgent(BaseAgent):
@@ -90,6 +127,7 @@ class ReviewerAgent(BaseAgent):
         self,
         config: Optional[AgentConfig] = None,
         llm_client: Optional[Any] = None,
+        verification_strategy: VerificationStrategy = VerificationStrategy.ADVERSARIAL,
     ):
         cfg = config or AgentConfig(
             role="Adversarial Claim Reviewer",
@@ -101,6 +139,7 @@ class ReviewerAgent(BaseAgent):
             ),
         )
         super().__init__(cfg, llm_client=llm_client)
+        self.verification_strategy = VerificationStrategy(verification_strategy)
 
     async def evaluate_claim(
         self,
@@ -119,14 +158,7 @@ class ReviewerAgent(BaseAgent):
         if batch_results:
             return batch_results[0]
 
-        # Defensive fallback if batch returned empty
-        return ReviewFeedback(
-            claim_id=claim.claim_id,
-            decision=VerificationDecision.UNVERIFIABLE,
-            reasoning="Evaluation produced no feedback.",
-            critique="Evaluation failed to produce output.",
-            is_supported_by_evidence=False,
-        )
+        raise ReviewerOutputError()
 
     async def evaluate_claims_batch(
         self,
@@ -135,9 +167,26 @@ class ReviewerAgent(BaseAgent):
         task_context: str = "",
         deliberation_context: str = "",
     ) -> List[ReviewFeedback]:
-        """Evaluate a batch of claims in a single structured LLM call with strict provenance and validation."""
+        outcome = await self.evaluate_claims_batch_outcome(
+            claims=claims,
+            evidence_by_claim=evidence_by_claim,
+            task_context=task_context,
+            deliberation_context=deliberation_context,
+        )
+        if outcome.error:
+            raise outcome.error
+        return outcome.feedbacks
+
+    async def evaluate_claims_batch_outcome(
+        self,
+        claims: List[Claim],
+        evidence_by_claim: Dict[str, List[Evidence]],
+        task_context: str = "",
+        deliberation_context: str = "",
+    ) -> ReviewerBatchOutcome:
+        """Return completed reviews together with any interruption, without losing partial decisions."""
         if not claims:
-            return []
+            return ReviewerBatchOutcome(feedbacks=[])
 
         logger.info(f"Reviewer evaluating batch of {len(claims)} claim(s)...")
 
@@ -160,6 +209,9 @@ class ReviewerAgent(BaseAgent):
                         meta_tags.append(f"Location: {e.evidence_location}")
                     if getattr(e, "retrieval_timestamp", None):
                         meta_tags.append(f"Retrieved: {e.retrieval_timestamp}")
+                    meta_tags.append(
+                        f"Externally verifiable: {'yes' if e.externally_verifiable else 'no'}"
+                    )
                     meta_str = ", ".join(meta_tags)
                     ev_lines.append(
                         f"    - [Evidence {e.evidence_id} ({meta_str})]: {e.supporting_content} (Reference: {e.source_reference})"
@@ -178,6 +230,9 @@ class ReviewerAgent(BaseAgent):
                 f"{', '.join(claim.unverified_evidence_references) if claim.unverified_evidence_references else 'None.'}\n"
                 f"- Specialist Reasoning: {claim.supporting_reasoning or 'None provided.'}\n"
                 f"- Stated Assumptions: {', '.join(claim.assumptions) if claim.assumptions else 'None stated.'}\n"
+                f"- Existing uncertainty: {', '.join(claim.uncertainty_notes) if claim.uncertainty_notes else 'None recorded.'}\n"
+                f"- Existing limitations: {', '.join(claim.limitations) if claim.limitations else 'None recorded.'}\n"
+                f"- Revision and review history (not evidence): {claim.verification_history}\n"
                 f"- Registered Evidence:\n{ev_text}\n"
             )
             claim_blocks.append(block)
@@ -187,7 +242,7 @@ class ReviewerAgent(BaseAgent):
             + "\n".join(claim_blocks)
             + f"\nGlobal Task Context:\n{task_context[:500]}\n\n"
             "DELIBERATION TRANSCRIPT (UNVERIFIED CONTEXT; NOT LEDGER EVIDENCE):\n"
-            f"{deliberation_context[:6000] if deliberation_context else 'None provided.'}\n\n"
+            f"{deliberation_context if deliberation_context else 'None provided.'}\n\n"
             f"MANDATORY INSTRUCTIONS:\n"
             f"1. You MUST independently evaluate EVERY claim listed above.\n"
             f"2. Your output JSON MUST contain a 'reviews' array containing EXACTLY ONE evaluation item for each of the following claim IDs: {sorted(list(expected_claim_ids))}.\n"
@@ -196,14 +251,16 @@ class ReviewerAgent(BaseAgent):
             f"strictly adhering to evidence provenance rules.\n"
             f"5. A claim with no external evidence artifact that asserts empirical performance (e.g. latency, throughput, benchmark) MUST NOT be ACCEPTed.\n"
             f"6. A claim classified as EMPIRICAL_RESULT MUST NOT be ACCEPTed without external evidence.\n"
-            f"7. Reviewer agreement or LLM consensus does NOT transform internal reasoning into external empirical verification."
+            f"7. Reviewer agreement or LLM consensus does NOT transform internal reasoning into external empirical verification.\n"
+            f"8. Report meaningful uncertainty and limitations in the structured output; do not hide missing evidence."
         )
 
+        results: List[ReviewFeedback] = []
         try:
             batch_out = await self.client.generate_structured(
                 prompt=prompt,
                 response_schema=BatchReviewSchema,
-                system_instruction=reviewer_system_instruction(),
+                system_instruction=reviewer_system_instruction(self.verification_strategy),
                 model=self.model_name,
                 temperature=0.1,
             )
@@ -227,7 +284,6 @@ class ReviewerAgent(BaseAgent):
             if duplicate_ids:
                 logger.warning(f"Batch review returned duplicate evaluations for IDs: {duplicate_ids}")
 
-            results: List[ReviewFeedback] = []
             missing_claims: List[Claim] = []
 
             for claim in claims:
@@ -241,6 +297,8 @@ class ReviewerAgent(BaseAgent):
                             reasoning=ev_out.reasoning,
                             critique=ev_out.critique,
                             suggested_fix=ev_out.suggested_fix,
+                            uncertainty_notes=ev_out.uncertainty_notes,
+                            limitations=ev_out.limitations,
                             is_supported_by_evidence=ev_out.is_supported_by_evidence,
                             is_evidence_relevant=ev_out.is_evidence_relevant,
                             has_contradictions=ev_out.has_contradictions,
@@ -253,33 +311,38 @@ class ReviewerAgent(BaseAgent):
 
             # If all claims were successfully audited, return results
             if not missing_claims:
-                return results
+                return ReviewerBatchOutcome(feedbacks=results)
 
             # Bounded recovery for missing or duplicate claims: attempt individual audits
             logger.warning(
                 f"Batch review missed {len(missing_claims)} claim(s). Executing bounded recovery..."
             )
             for claim in missing_claims:
-                recovered = await self._recover_single_claim(
-                    claim=claim,
-                    evidence_items=evidence_by_claim.get(claim.claim_id, []),
-                    task_context=task_context,
-                    deliberation_context=deliberation_context,
-                )
+                try:
+                    recovered = await self._recover_single_claim(
+                        claim=claim,
+                        evidence_items=evidence_by_claim.get(claim.claim_id, []),
+                        task_context=task_context,
+                        deliberation_context=deliberation_context,
+                    )
+                except Exception as recovery_error:
+                    logger.warning(
+                        "Individual recovery stopped (%s); preserving %s completed review(s).",
+                        type(recovery_error).__name__,
+                        len(results),
+                    )
+                    return ReviewerBatchOutcome(feedbacks=results, error=recovery_error)
                 results.append(recovered)
 
-            return results
+            return ReviewerBatchOutcome(feedbacks=results)
 
-        except (LLMQuotaExhaustedError, LLMBudgetExceededError):
-            # Quota/budget errors must propagate immediately without bounded fallback
-            raise
-
-        except Exception as batch_err:
+        except LLMError as batch_err:
+            if not isinstance(batch_err, LLMStructuredOutputError):
+                return ReviewerBatchOutcome(feedbacks=results, error=batch_err)
             logger.warning(
-                f"Batch review request failed ({batch_err.__class__.__name__}: {batch_err}). "
-                f"Initiating bounded individual recovery for {len(claims)} claim(s)..."
+                "Batch review request failed (%s); starting bounded same-provider recovery.",
+                type(batch_err).__name__,
             )
-            # Bounded recovery: fall back to auditing each claim individually
             results = []
             for claim in claims:
                 try:
@@ -290,24 +353,37 @@ class ReviewerAgent(BaseAgent):
                         deliberation_context=deliberation_context,
                     )
                     results.append(single_rev)
-                except (LLMQuotaExhaustedError, LLMBudgetExceededError):
-                    raise
                 except Exception as rec_err:
                     logger.error(
-                        f"Individual recovery failed for claim [{claim.claim_id}]: {rec_err}. "
-                        f"Assigning UNVERIFIABLE verdict."
+                        "Individual recovery failed for claim [%s] (%s); leaving it unreviewed.",
+                        claim.claim_id,
+                        type(rec_err).__name__,
                     )
-                    # Never treat batch-level failure as claim acceptance!
+                    return ReviewerBatchOutcome(feedbacks=results, error=rec_err)
+            return ReviewerBatchOutcome(feedbacks=results)
+        except Exception as batch_err:
+            logger.warning(
+                "Batch review request failed (%s); starting bounded same-provider recovery.",
+                type(batch_err).__name__,
+            )
+            results = []
+            for claim in claims:
+                try:
                     results.append(
-                        ReviewFeedback(
-                            claim_id=claim.claim_id,
-                            decision=VerificationDecision.UNVERIFIABLE,
-                            reasoning=f"Audit failed due to error: {rec_err}",
-                            critique="Batch and individual audit recovery failed.",
-                            is_supported_by_evidence=False,
+                        await self._recover_single_claim(
+                            claim=claim,
+                            evidence_items=evidence_by_claim.get(claim.claim_id, []),
+                            task_context=task_context,
+                            deliberation_context=deliberation_context,
                         )
                     )
-            return results
+                except Exception as recovery_error:
+                    logger.warning(
+                        "Individual recovery failed (%s); leaving remaining claims unreviewed.",
+                        type(recovery_error).__name__,
+                    )
+                    return ReviewerBatchOutcome(feedbacks=results, error=recovery_error)
+            return ReviewerBatchOutcome(feedbacks=results)
 
     async def _recover_single_claim(
         self,
@@ -332,6 +408,8 @@ class ReviewerAgent(BaseAgent):
             f"Originating Agent: {claim.originating_role} ({claim.originating_agent})\n"
             f"Agent's Supporting Reasoning: {claim.supporting_reasoning or 'None provided.'}\n"
             f"Assumptions Stated: {', '.join(claim.assumptions) if claim.assumptions else 'None stated.'}\n"
+            f"Agent-supplied references (not evidence): "
+            f"{', '.join(claim.unverified_evidence_references) if claim.unverified_evidence_references else 'None.'}\n"
             f"Available Evidence:\n{ev_text}\n\n"
             f"Global Task Context: {task_context[:500]}\n\n"
             "DELIBERATION TRANSCRIPT (UNVERIFIED CONTEXT; NOT LEDGER EVIDENCE):\n"
@@ -343,64 +421,68 @@ class ReviewerAgent(BaseAgent):
             eval_out = await self.client.generate_structured(
                 prompt=prompt,
                 response_schema=ClaimEvaluationSchema,
-                system_instruction=reviewer_system_instruction(),
+                system_instruction=reviewer_system_instruction(self.verification_strategy),
                 model=self.model_name,
                 temperature=0.1,
             )
+            if _normalize_claim_id(eval_out.claim_id) != _normalize_claim_id(claim.claim_id):
+                raise ReviewerOutputError()
             return ReviewFeedback(
                 claim_id=claim.claim_id,
                 decision=eval_out.decision,
                 reasoning=eval_out.reasoning,
                 critique=eval_out.critique,
                 suggested_fix=eval_out.suggested_fix,
+                uncertainty_notes=eval_out.uncertainty_notes,
+                limitations=eval_out.limitations,
                 is_supported_by_evidence=eval_out.is_supported_by_evidence,
                 is_evidence_relevant=eval_out.is_evidence_relevant,
                 has_contradictions=eval_out.has_contradictions,
                 assumptions_presented_as_facts=eval_out.assumptions_presented_as_facts,
                 logically_valid=eval_out.logically_valid,
             )
-        except (LLMQuotaExhaustedError, LLMBudgetExceededError):
-            raise
-        except Exception as e:
-            logger.warning(f"Structured recovery failed ({e}), attempting text parse fallback...")
+        except LLMStructuredOutputError as structured_error:
+            logger.warning(
+                "Structured review output was invalid (%s); attempting one bounded same-provider text recovery.",
+                type(structured_error).__name__,
+            )
             try:
                 raw_text = await self.client.generate_text(
                     prompt=prompt + "\nReturn ONLY valid JSON.",
-                    system_instruction=reviewer_system_instruction(),
+                    system_instruction=reviewer_system_instruction(self.verification_strategy),
                     model=self.model_name,
                     temperature=0.1,
                 )
                 parsed = parse_json_safely(raw_text)
-                dec_str = parsed.get("decision", "UNVERIFIABLE").upper()
-                # If parsed decision is not valid or was malformed, default to UNVERIFIABLE
-                decision = VerificationDecision(dec_str) if dec_str in VerificationDecision.__members__ else VerificationDecision.UNVERIFIABLE
-                # Crucial safety check: never silently accept on recovery fallback if evidence was not validated
-                if decision == VerificationDecision.ACCEPT and not parsed.get("is_supported_by_evidence"):
-                    decision = VerificationDecision.REQUEST_REVISION
-
+                evaluation = ClaimEvaluationSchema.model_validate(parsed)
+                if _normalize_claim_id(evaluation.claim_id) != _normalize_claim_id(claim.claim_id):
+                    raise ReviewerOutputError()
                 return ReviewFeedback(
                     claim_id=claim.claim_id,
-                    decision=decision,
-                    reasoning=parsed.get("reasoning", "Audit completed via text fallback."),
-                    critique=parsed.get("critique", "Evaluated via bounded fallback."),
-                    suggested_fix=parsed.get("suggested_fix", None),
-                    is_supported_by_evidence=bool(parsed.get("is_supported_by_evidence", False)),
-                    is_evidence_relevant=bool(parsed.get("is_evidence_relevant", False)),
-                    has_contradictions=bool(parsed.get("has_contradictions", False)),
-                    assumptions_presented_as_facts=bool(parsed.get("assumptions_presented_as_facts", False)),
-                    logically_valid=bool(parsed.get("logically_valid", False)),
+                    decision=evaluation.decision,
+                    reasoning=evaluation.reasoning,
+                    critique=evaluation.critique,
+                    suggested_fix=evaluation.suggested_fix,
+                    uncertainty_notes=evaluation.uncertainty_notes,
+                    limitations=evaluation.limitations,
+                    is_supported_by_evidence=evaluation.is_supported_by_evidence,
+                    is_evidence_relevant=evaluation.is_evidence_relevant,
+                    has_contradictions=evaluation.has_contradictions,
+                    assumptions_presented_as_facts=evaluation.assumptions_presented_as_facts,
+                    logically_valid=evaluation.logically_valid,
                 )
-            except (LLMQuotaExhaustedError, LLMBudgetExceededError):
+            except ReviewerOutputError:
                 raise
-            except Exception as final_e:
-                # Never accept on failure
-                return ReviewFeedback(
-                    claim_id=claim.claim_id,
-                    decision=VerificationDecision.UNVERIFIABLE,
-                    reasoning=f"Audit failed during text recovery: {final_e}",
-                    critique="Failed to verify claim due to parsing errors.",
-                    is_supported_by_evidence=False,
+            except LLMError:
+                raise
+            except Exception as final_error:
+                logger.warning(
+                    "Text review recovery was invalid (%s).",
+                    type(final_error).__name__,
                 )
+                raise ReviewerOutputError() from final_error
+        except LLMError:
+            raise
 
     async def execute(self, context: Optional[Dict[str, Any]] = None) -> AgentResponse:
         """Generic execution implementation to satisfy BaseAgent contract."""

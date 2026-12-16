@@ -99,6 +99,7 @@ async def test_real_mcp_stdio_protocol_end_to_end():
                 "start_medha_task",
                 "get_execution_status",
                 "get_execution_result",
+                "get_verification_report",
                 "run_medha_task",
                 "run_baseline",
             }
@@ -144,7 +145,7 @@ async def test_real_mcp_stdio_protocol_end_to_end():
                     break
                 await asyncio.sleep(0.01)
             assert failed_status["status"] == "FAILED"
-            assert failed_status["error"] == "RuntimeError"
+            assert failed_status["error"] == "The provider request failed; execution stopped safely."
             assert "mocked orchestrator failure" not in failed_status["error"]
 
             accepted = await _call_json(
@@ -164,6 +165,10 @@ async def test_real_mcp_stdio_protocol_end_to_end():
                     {"execution_id": job_id},
                 )
                 if status["status"] in {"COMPLETED", "AWAITING_DELIVERY"}:
+                    verification = await _call_json(
+                        session, "get_verification_report", {"execution_id": job_id},
+                    )
+                    assert verification["status"] == "NOT_PERFORMED"
                     result = await _call_json(
                         session,
                         "get_execution_result",

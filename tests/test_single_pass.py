@@ -49,7 +49,7 @@ async def test_successful_task_uses_exactly_one_generation_call_and_reports_prov
     events = []
     orchestrator = _orchestrator(sdk)
 
-    result = await orchestrator.run_task("Explain a simple cache strategy", event_callback=events.append)
+    result = await orchestrator._run_single_pass_task("Explain a simple cache strategy", event_callback=events.append)
 
     assert result.status == "SUCCESS"
     assert result.final_answer == "A concise answer."
@@ -77,7 +77,7 @@ async def test_successful_task_uses_exactly_one_generation_call_and_reports_prov
 async def test_success_without_provider_usage_is_clearly_estimated():
     sdk = MagicMock()
     sdk.aio.models.generate_content = AsyncMock(return_value=_response(usage=None))
-    result = await _orchestrator(sdk).run_task("Explain a cache")
+    result = await _orchestrator(sdk)._run_single_pass_task("Explain a cache")
 
     assert result.status == "SUCCESS"
     assert result.token_usage_source == "estimated"
@@ -90,7 +90,7 @@ async def test_success_without_provider_usage_is_clearly_estimated():
 async def test_empty_input_is_rejected_without_provider_call():
     sdk = MagicMock()
     sdk.aio.models.generate_content = AsyncMock()
-    result = await _orchestrator(sdk).run_task("   ")
+    result = await _orchestrator(sdk)._run_single_pass_task("   ")
 
     assert result.status == "FAILED"
     assert result.request_count == 0
@@ -103,7 +103,7 @@ async def test_estimated_input_budget_is_enforced_before_provider_call(monkeypat
     monkeypatch.setattr(settings, "MAX_INPUT_TOKENS_PER_TASK", 2)
     sdk = MagicMock()
     sdk.aio.models.generate_content = AsyncMock()
-    result = await _orchestrator(sdk).run_task("A task that is larger than two estimated tokens")
+    result = await _orchestrator(sdk)._run_single_pass_task("A task that is larger than two estimated tokens")
 
     assert result.status == "FAILED"
     assert result.request_count == 0
@@ -119,7 +119,7 @@ async def test_generation_timeout_returns_failed_result():
         await asyncio.Event().wait()
 
     sdk.aio.models.generate_content = AsyncMock(side_effect=hang)
-    result = await _orchestrator(sdk, timeout=0.02).run_task("Answer before the deadline")
+    result = await _orchestrator(sdk, timeout=0.02)._run_single_pass_task("Answer before the deadline")
 
     assert result.status == "FAILED"
     assert result.request_count == 1
@@ -132,7 +132,7 @@ async def test_quota_exhaustion_stops_without_provider_fallback():
     sdk.aio.models.generate_content = AsyncMock(
         side_effect=LLMQuotaExhaustedError("daily quota exhausted")
     )
-    result = await _orchestrator(sdk).run_task("Do not switch providers")
+    result = await _orchestrator(sdk)._run_single_pass_task("Do not switch providers")
 
     assert result.status == "FAILED"
     assert result.request_count == 1
@@ -153,7 +153,7 @@ async def test_transient_503_retries_are_bounded_and_counted(monkeypatch):
         _response("Recovered answer", usage=(8, 4, 12)),
     ])
 
-    result = await _orchestrator(sdk).run_task("Retry only the transient failure")
+    result = await _orchestrator(sdk)._run_single_pass_task("Retry only the transient failure")
 
     assert result.status == "SUCCESS"
     assert result.request_count == 2

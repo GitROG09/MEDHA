@@ -76,7 +76,12 @@ async def test_planner_creates_plan():
     assert plan.subtasks[1].role == "Quantum Error Correction Specialist"
     assert plan.subtasks[1].dependencies == ["T1"]
     planner_prompt = mock_client.aio.models.generate_content.call_args.kwargs["config"].system_instruction
-    assert "architecture, privacy, security, reliability, and deployment reviews" in planner_prompt
+    assert "shared topic or broad domain scope is not a dependency" in planner_prompt
+    assert "every explicit hard constraint" in planner_prompt
+    assert "UNKNOWN must never be treated as satisfied" in planner_prompt
+    assert "attendance system" not in planner_prompt
+    user_prompt = str(mock_client.aio.models.generate_content.call_args.kwargs["contents"])
+    assert "every explicit hard constraint as a separate checkpoint" in user_prompt
 
 
 @pytest.mark.asyncio
@@ -92,6 +97,67 @@ async def test_planner_fallback_on_invalid_json():
     assert isinstance(plan, TaskPlan)
     assert len(plan.subtasks) >= 2
     assert "Primary Domain Specialist" in plan.subtasks[0].role
+
+
+@pytest.mark.asyncio
+async def test_planner_emergency_fallback_respects_one_specialist_limit():
+    mock_client = MagicMock()
+    mock_client.generate_structured = AsyncMock(side_effect=ValueError("invalid structured response"))
+    mock_client.generate_text = AsyncMock(return_value="NOT VALID JSON")
+    planner = TaskPlanner(llm_client=mock_client)
+
+    plan = await planner.create_plan("Assess an environmental monitoring program", max_subtasks=1)
+
+    assert len(plan.subtasks) == 1
+    assert plan.subtasks[0].id == "T1"
+
+
+@pytest.mark.asyncio
+async def test_planner_rejects_over_limit_and_uses_bounded_fallback():
+    mock_client = MagicMock()
+    mock_client.generate_structured = AsyncMock(return_value=TaskPlan(
+        task="Task",
+        subtasks=[
+            SubTask(id="T1", role="Research Specialist", objective="Research"),
+            SubTask(id="T2", role="Evidence Specialist", objective="Assess evidence"),
+        ],
+    ))
+    mock_client.generate_text = AsyncMock(return_value="NOT VALID JSON")
+    planner = TaskPlanner(llm_client=mock_client)
+
+    plan = await planner.create_plan("Evaluate an education intervention", max_subtasks=1)
+
+    assert len(plan.subtasks) == 1
+    assert plan.subtasks[0].id == "T1"
+    assert mock_client.generate_text.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "task",
+    [
+        "Compare academic research methods for a university study",
+        "Assess healthcare technology operations for a clinic",
+        "Evaluate financial risk in a small business",
+        "Review software architecture for a distributed service",
+        "Analyze sustainability options for a local transport system",
+        "Help choose between two general-purpose project strategies",
+    ],
+)
+async def test_planner_accepts_task_specific_domain_roles(task):
+    mock_client = MagicMock()
+    mock_client.generate_structured = AsyncMock(return_value=TaskPlan(
+        task=task,
+        subtasks=[
+            SubTask(id="T1", role="Task-Specific Analyst", objective=f"Analyze: {task}"),
+        ],
+    ))
+    planner = TaskPlanner(llm_client=mock_client)
+
+    plan = await planner.create_plan(task, max_subtasks=1)
+
+    assert len(plan.subtasks) == 1
+    assert plan.subtasks[0].role == "Task-Specific Analyst"
 
 
 @pytest.mark.asyncio
@@ -193,7 +259,8 @@ async def test_specialist_preserves_nested_findings():
     response_text = (
         '{"deliverable":"Review complete",'
         '"findings":["Data minimization",["Retention limits",["Access controls"]],'
-        '{"risk":"secondary use"}]}'
+        '{"risk":"secondary use"}],'
+        '"constraint_assessments":["Budget cap: A SATISFIED; B SATISFIED; C VIOLATED"]}'
     )
     mock_client.aio.models.generate_content = AsyncMock(
         return_value=_mock_llm_response(response_text)
@@ -207,15 +274,36 @@ async def test_specialist_preserves_nested_findings():
         "Retention limits",
         "Access controls",
         '{"risk": "secondary use"}',
+        "Hard-constraint assessment: Budget cap: A SATISFIED; B SATISFIED; C VIOLATED",
     ]
 
 
 def test_specialist_prompt_bounds_structured_output_size():
-    prompt = _create_test_specialist(MagicMock())._build_execution_prompt()
+    task = (
+        "Provider B costs 12% more than A, meets the required uptime target, "
+        "and must migrate within 30 days; budget allows at most 15% above A."
+    )
+    agent = _create_test_specialist(MagicMock())
+    prompt = agent._build_execution_prompt({"task_description": task})
+    system_instruction = agent._build_system_instruction()
 
     assert "at most 650 words" in prompt
     assert "at most 8 concise items" in prompt
     assert "Do not repeat" in prompt
+    assert "Original User Task (authoritative facts and constraints)" in prompt
+    assert task in prompt
+    assert "SATISFIED, VIOLATED, or UNKNOWN" in prompt
+    assert "Never invent costs, measurements, percentages" in system_instruction
+    assert "UNKNOWN is not satisfied" in system_instruction
+    analyst_instruction = AnalystAgent(
+        AgentConfig(
+            role="Cloud Cost Analyst",
+            objective="Compare providers against the stated budget",
+        ),
+        llm_client=MagicMock(),
+    )._build_system_instruction()
+    assert "only when supplied data supports the calculation" in analyst_instruction
+    assert "do not invent a figure" in analyst_instruction
 
 
 def test_specialist_output_schema_enforces_response_bounds():
@@ -223,6 +311,11 @@ def test_specialist_output_schema_enforces_response_bounds():
         SpecialistOutputSchema(deliverable="x" * 8001)
     with pytest.raises(ValidationError):
         SpecialistOutputSchema(deliverable="Concise", findings=["finding"] * 9)
+    assessments = SpecialistOutputSchema(
+        deliverable="Concise",
+        constraint_assessments=[f"Constraint {index}: UNKNOWN" for index in range(9)],
+    )
+    assert len(assessments.constraint_assessments) == 9
 
 
 @pytest.mark.asyncio
@@ -246,6 +339,11 @@ async def test_specialist_uses_one_schema_correction_before_fallback():
     assert mock_client.generate_structured.await_count == 2
     assert mock_client.generate_structured.await_args.kwargs["max_retries"] == 1
     mock_client.generate_text.assert_not_awaited()
+    correction_prompt = mock_client.generate_structured.await_args_list[1].kwargs["prompt"]
+    assert "bad shape" in correction_prompt
+    assert initial_error.raw_text in correction_prompt
+    assert "Execute your assigned task" not in correction_prompt
+    assert len(correction_prompt) < len(agent._build_execution_prompt())
 
 
 @pytest.mark.asyncio

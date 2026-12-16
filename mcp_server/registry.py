@@ -15,6 +15,7 @@ from config.settings import (
     MEDHA_STORAGE_MODE,
 )
 from utils.helpers import generate_id
+from utils.retry import user_safe_error_message
 
 
 ACTIVE_STATUSES = {"QUEUED", "RUNNING"}
@@ -45,6 +46,7 @@ class ExecutionJob:
     medha_execution_id: Optional[str] = None
     result: Optional[Dict[str, Any]] = None
     error: Optional[str] = None
+    cancellation_requested: bool = False
     _task_handle: Optional[asyncio.Task] = field(
         default=None, repr=False, compare=False
     )
@@ -60,6 +62,7 @@ class ExecutionJob:
             "updated_at": self.updated_at,
             "medha_execution_id": self.medha_execution_id,
             "error": self.error,
+            "cancellation_requested": self.cancellation_requested,
         }
 
         if include_result:
@@ -293,6 +296,8 @@ class ExecutionRegistry:
             job.updated_at = job.started_at
             self._persist(job)
 
+        result: Optional[Dict[str, Any]] = None
+        final_status: Optional[str] = None
         try:
             raw_result = await runner()
             result = self._serialize_result(raw_result)
@@ -308,43 +313,17 @@ class ExecutionRegistry:
             if not self.persist_records:
                 final_status = "AWAITING_DELIVERY"
 
-            async with self._lock:
-                job = self._jobs.get(job_id)
+            await self._store_result(job_id, result, final_status)
 
-                if job is None:
-                    return
-
-                if job.status == "CANCELLED":
-                    job._task_handle = None
-                    job.updated_at = utc_now()
-                    self._persist(job)
-                    return
-
-                job.result = result
-                job.medha_execution_id = result.get("execution_id")
-                if not self.persist_records:
-                    job.task = ""
-                self._set_status(job, final_status)
-                job.finished_at = utc_now()
-                job.updated_at = job.finished_at
-                job._task_handle = None
-
-                self._persist(job)
-                await self._prune_locked()
-
-        except asyncio.CancelledError:
-            async with self._lock:
-                job = self._jobs.get(job_id)
-
-                if job is not None:
-                    self._set_status(job, "CANCELLED")
-                    job.error = "Execution was cancelled."
-                    if not self.persist_records:
-                        job.task = ""
-                    job.finished_at = utc_now()
-                    job.updated_at = job.finished_at
-                    job._task_handle = None
-                    self._persist(job)
+        except asyncio.CancelledError as cancellation:
+            if result is not None and final_status is not None:
+                await self._finish_result_after_cancellation(
+                    job_id,
+                    result,
+                    final_status,
+                )
+                return
+            await self._store_cancelled(job_id, cancellation)
 
             raise
 
@@ -353,21 +332,88 @@ class ExecutionRegistry:
                 job = self._jobs.get(job_id)
 
                 if job is not None:
-                    if job.status == "CANCELLED":
+                    if job.status in TERMINAL_STATUSES | DELIVERY_PENDING_STATUSES:
                         job._task_handle = None
                         job.updated_at = utc_now()
                         self._persist(job)
                         return
-                    self._set_status(job, "FAILED")
+                    cancelled = job.cancellation_requested
+                    self._set_status(job, "CANCELLED" if cancelled else "FAILED")
                     if not self.persist_records:
                         job.task = ""
-                    job.error = f"{type(exc).__name__}: {exc}" if self.persist_records else type(exc).__name__
+                    job.error = (
+                        "Execution was cancelled."
+                        if cancelled
+                        else user_safe_error_message(exc)
+                    )
                     job.finished_at = utc_now()
                     job.updated_at = job.finished_at
                     job._task_handle = None
 
                     self._persist(job)
                     await self._prune_locked()
+
+    async def _store_result(
+        self,
+        job_id: str,
+        result: Dict[str, Any],
+        final_status: str,
+    ) -> None:
+        async with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None or job.status in TERMINAL_STATUSES | DELIVERY_PENDING_STATUSES:
+                return
+
+            job.result = result
+            job.medha_execution_id = result.get("execution_id")
+            job.error = None
+            if not self.persist_records:
+                job.task = ""
+            self._set_status(job, final_status)
+            job.finished_at = utc_now()
+            job.updated_at = job.finished_at
+            job._task_handle = None
+            self._persist(job)
+            await self._prune_locked()
+
+    async def _finish_result_after_cancellation(
+        self,
+        job_id: str,
+        result: Dict[str, Any],
+        final_status: str,
+    ) -> None:
+        finalizer = asyncio.create_task(
+            self._store_result(job_id, result, final_status)
+        )
+        while not finalizer.done():
+            try:
+                await asyncio.shield(finalizer)
+            except asyncio.CancelledError:
+                continue
+        finalizer.result()
+
+    async def _store_cancelled(
+        self,
+        job_id: str,
+        cancellation: asyncio.CancelledError,
+    ) -> None:
+        async with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None or job.status in TERMINAL_STATUSES | DELIVERY_PENDING_STATUSES:
+                return
+
+            self._set_status(job, "CANCELLED")
+            job.error = "Execution was cancelled."
+            partial_result = getattr(cancellation, "partial_result", None)
+            if isinstance(partial_result, dict):
+                job.result = dict(partial_result)
+                job.medha_execution_id = partial_result.get("execution_id")
+            if not self.persist_records:
+                job.task = ""
+            job.finished_at = utc_now()
+            job.updated_at = job.finished_at
+            job._task_handle = None
+            self._persist(job)
 
     def _load_from_disk(self, job_id: str) -> Optional[ExecutionJob]:
         """Recover a persisted job record."""
@@ -391,6 +437,7 @@ class ExecutionRegistry:
                 medha_execution_id=data.get("medha_execution_id"),
                 result=data.get("result"),
                 error=data.get("error"),
+                cancellation_requested=bool(data.get("cancellation_requested", False)),
             )
 
             # A running task cannot survive a process restart.
@@ -457,13 +504,22 @@ class ExecutionRegistry:
             if job.status in TERMINAL_STATUSES | DELIVERY_PENDING_STATUSES:
                 return job.to_dict(include_result=False)
 
-            self._set_status(job, "CANCELLED")
-            job.error = "Execution was cancelled by the MCP client."
-            if not self.persist_records:
-                job.task = ""
-            job.finished_at = utc_now()
             task_handle = job._task_handle
-            job._task_handle = None
+            if job.status == "QUEUED":
+                self._set_status(job, "CANCELLED")
+                job.error = "Execution was cancelled by the MCP client."
+                if not self.persist_records:
+                    job.task = ""
+                job.finished_at = utc_now()
+                job._task_handle = None
+                self._persist(job)
+                if task_handle is not None and not task_handle.done():
+                    task_handle.cancel()
+                return job.to_dict(include_result=False)
+
+            job.cancellation_requested = True
+            job.error = "Cancellation requested; waiting for execution cleanup."
+            job.updated_at = utc_now()
             self._persist(job)
             if task_handle is not None and not task_handle.done():
                 task_handle.cancel()

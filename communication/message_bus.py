@@ -3,6 +3,9 @@ from collections import defaultdict
 from typing import Callable, Dict, List, Optional, Set
 
 from communication.message import Message
+from models.deliberation_models import (
+    DeliberationMessage, DeliberationMessageOrigin, DeliberationMessageType,
+)
 from models.schemas import MessageType
 from utils.helpers import generate_id
 from utils.logger import get_logger
@@ -38,6 +41,25 @@ class MessageBus:
         self.max_response_depth = max_response_depth
         self.event_callback = event_callback
         self._lock = asyncio.Lock()
+        self._deliberation_roles: Dict[tuple[str, str], tuple[str, str]] = {}
+        self._deliberation_capabilities: Dict[tuple[str, str], object] = {}
+
+    def authorize_deliberation(
+        self, execution_id: str, deliberation_id: str, claim_owner: str, peer: str,
+    ) -> object:
+        """Bind a discussion to its selected claim owner and independent peer."""
+        if not execution_id or not deliberation_id or claim_owner == peer:
+            raise ValueError("A discussion requires distinct authorized participants.")
+        if any(self._agent_executions.get(agent_id) != execution_id for agent_id in (claim_owner, peer)):
+            raise ValueError("Discussion participants must be registered for the execution.")
+        key = (execution_id, deliberation_id)
+        roles = (claim_owner, peer)
+        if key in self._deliberation_roles:
+            raise ValueError("Discussion participants cannot be reassigned.")
+        self._deliberation_roles[key] = roles
+        capability = object()
+        self._deliberation_capabilities[key] = capability
+        return capability
 
     def register_agent(
         self,
@@ -84,6 +106,96 @@ class MessageBus:
         if recipient_id != "ALL" and recipient_id not in self._inboxes:
             raise ValueError(f"Recipient agent [{recipient_id}] is not registered.")
         execution_id = message.effective_execution_id
+        if message.metadata.get("deliberation_exchange"):
+            raw_protocol = message.metadata.get("deliberation_protocol")
+            if not isinstance(raw_protocol, dict):
+                raise ValueError("Deliberation messages require a structured protocol record.")
+            protocol = DeliberationMessage.model_validate(raw_protocol)
+            if protocol.message_type == DeliberationMessageType.CLAIM_PRESENTATION:
+                allowed_types = {MessageType.CLAIM_PRESENTATION}
+                expected_origin = DeliberationMessageOrigin.SPECIALIST_OUTPUT
+            elif protocol.message_type == DeliberationMessageType.CHALLENGE:
+                allowed_types = {MessageType.CHALLENGE}
+                expected_origin = DeliberationMessageOrigin.PROVIDER_RESPONSE
+            elif protocol.message_type == DeliberationMessageType.CLARIFICATION and protocol.response_outcome is None:
+                allowed_types = {MessageType.CLARIFICATION}
+                expected_origin = DeliberationMessageOrigin.DETERMINISTIC_COORDINATOR
+            else:
+                allowed_types = {
+                    MessageType.RESPONSE, MessageType.CLARIFICATION, MessageType.EVIDENCE_RESPONSE,
+                    MessageType.AGREEMENT, MessageType.DISAGREEMENT, MessageType.HANDOFF,
+                }
+                expected_origin = DeliberationMessageOrigin.PROVIDER_RESPONSE
+            if message.message_type not in allowed_types or protocol.origin != expected_origin:
+                raise ValueError("Deliberation envelope type or message origin is inconsistent.")
+            if protocol.message_type in {
+                DeliberationMessageType.CLAIM_PRESENTATION, DeliberationMessageType.CHALLENGE,
+                DeliberationMessageType.CLARIFICATION,
+            } or protocol.response_outcome is not None:
+                roles = self._deliberation_roles.get((execution_id, protocol.deliberation_id))
+                if roles is None:
+                    raise ValueError("Deliberation participants were not authorized.")
+                owner, peer = roles
+                expected = (
+                    (peer, owner) if protocol.message_type == DeliberationMessageType.CHALLENGE
+                    or (protocol.message_type == DeliberationMessageType.CLARIFICATION
+                        and protocol.response_outcome is None)
+                    else (owner, peer)
+                )
+                if (sender_id, recipient_id) != expected:
+                    raise ValueError("Deliberation sender or recipient is not authorized for this role.")
+            if (
+                protocol.message_id != message.message_id
+                or protocol.execution_id != execution_id
+                or protocol.sender_agent_id != sender_id
+                or protocol.recipient_agent_id != recipient_id
+                or protocol.content != message.content
+                or protocol.response_to_message_id != message.reply_to_message_id
+                or protocol.related_claim_ids != message.claim_references
+                or protocol.related_evidence_ids != message.evidence_references
+                or protocol.round_number != message.metadata.get("round_number")
+            ):
+                raise ValueError("Deliberation message does not match its protocol record.")
+            prior = [
+                item for item in self._history
+                if item.effective_execution_id == execution_id
+                and isinstance(item.metadata.get("deliberation_protocol"), dict)
+            ]
+            if protocol.sequence != len(prior) + 1:
+                raise ValueError("Deliberation message sequence is out of order.")
+            if protocol.message_type == DeliberationMessageType.CHALLENGE:
+                presentation = next((
+                    item for item in reversed(prior)
+                    if item.metadata["deliberation_protocol"].get("deliberation_id") == protocol.deliberation_id
+                    and item.metadata["deliberation_protocol"].get("message_type")
+                    == DeliberationMessageType.CLAIM_PRESENTATION.value
+                    and protocol.related_claim_ids[0] in item.claim_references
+                    and item.effective_sender_id == recipient_id
+                    and item.effective_recipient_id == sender_id
+                ), None)
+                if presentation is None:
+                    raise ValueError("A challenge must follow the claim owner's presentation.")
+            if protocol.response_outcome is not None:
+                parent = next((item for item in prior if item.message_id == message.reply_to_message_id), None)
+                parent_record = parent.metadata.get("deliberation_protocol") if parent else None
+                if (
+                    parent is None
+                    or not isinstance(parent_record, dict)
+                    or parent_record.get("deliberation_id") != protocol.deliberation_id
+                    or parent_record.get("message_type") not in {
+                        DeliberationMessageType.CHALLENGE.value,
+                        DeliberationMessageType.CLARIFICATION.value,
+                    }
+                    or parent.effective_sender_id != recipient_id
+                    or parent.effective_recipient_id != sender_id
+                ):
+                    raise ValueError("Deliberation response does not address an outstanding challenge.")
+                if any(
+                    item.reply_to_message_id == parent.message_id
+                    and item.metadata["deliberation_protocol"].get("response_outcome") is not None
+                    for item in prior
+                ):
+                    raise ValueError("The deliberation challenge was already answered.")
         if execution_id and self._agent_executions.get(sender_id, execution_id) != execution_id:
             raise ValueError(f"Sender agent [{sender_id}] is not registered for execution [{execution_id}].")
         if recipient_id != "ALL" and execution_id:
@@ -102,13 +214,23 @@ class MessageBus:
                 raise RuntimeError("Maximum inter-agent response depth reached.")
             message.metadata["response_depth"] = depth
 
-    async def publish(self, message: Message) -> bool:
+    async def publish(self, message: Message, *, deliberation_capability: Optional[object] = None) -> bool:
         """Publish a message to a specific agent inbox or broadcast to all registered agents."""
         async with self._lock:
-            self._validate_message(message)
             if message.message_id in self._message_ids:
                 logger.debug("Ignoring duplicate message [%s].", message.message_id)
                 return False
+            if "deliberation_protocol" in message.metadata:
+                if not message.metadata.get("deliberation_exchange"):
+                    raise ValueError("Structured deliberation records require the deliberation envelope.")
+                protocol = message.metadata["deliberation_protocol"]
+                if not isinstance(protocol, dict):
+                    raise ValueError("Deliberation messages require a structured protocol record.")
+                key = (message.effective_execution_id, protocol.get("deliberation_id"))
+                expected_capability = self._deliberation_capabilities.get(key)
+                if expected_capability is None or deliberation_capability is not expected_capability:
+                    raise ValueError("Deliberation publishing capability is not authorized.")
+            self._validate_message(message)
             execution_id = message.effective_execution_id
             if execution_id and self._execution_counts[execution_id] >= self.max_messages_per_execution:
                 raise RuntimeError(f"Message limit reached for execution [{execution_id}].")
@@ -255,4 +377,6 @@ class MessageBus:
         """Reset the message bus."""
         self._inboxes.clear()
         self._history.clear()
+        self._deliberation_roles.clear()
+        self._deliberation_capabilities.clear()
 

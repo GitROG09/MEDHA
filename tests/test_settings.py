@@ -8,6 +8,7 @@ def test_settings_load_defaults():
     assert settings.LLM_PROVIDER in ("groq", "gemini")
     assert settings.GROQ_MODEL == "openai/gpt-oss-20b"
     assert settings.GEMINI_MODEL is not None
+    assert settings.MAX_SPECIALISTS_PER_EXECUTION >= 1
     assert settings.MAX_CONCURRENT_AGENTS >= 1
     assert settings.MAX_PARALLEL_LLM_REQUESTS >= 1
     assert settings.MEDHA_EXECUTION_MODE in ("lite", "balanced", "full")
@@ -106,6 +107,14 @@ def test_validate_settings_invalid_concurrency(monkeypatch):
     monkeypatch.setattr(settings, "GROQ_API_KEY", "dummy_groq_key_123")
     monkeypatch.setattr(settings, "MAX_CONCURRENT_AGENTS", 0)
     with pytest.raises(ValueError, match="MAX_CONCURRENT_AGENTS must be at least 1"):
+        settings.validate_settings()
+
+
+def test_validate_settings_invalid_specialist_limit(monkeypatch):
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "groq")
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "dummy_groq_key_123")
+    monkeypatch.setattr(settings, "MAX_SPECIALISTS_PER_EXECUTION", 0)
+    with pytest.raises(ValueError, match="MAX_SPECIALISTS_PER_EXECUTION must be at least 1"):
         settings.validate_settings()
 
 

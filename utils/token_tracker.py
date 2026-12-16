@@ -16,6 +16,7 @@ from models.provider_call import (
     ProviderCallRecord,
     ProviderCallStatus,
 )
+from utils.cost_policy import ExecutionBudget
 
 MAX_RETAINED_PROVIDER_CALLS = 4096
 
@@ -157,10 +158,16 @@ class TokenTracker:
         self._lock = asyncio.Lock()
         self._provider_call_records = deque(maxlen=MAX_RETAINED_PROVIDER_CALLS)
         self._dropped_provider_call_records = 0
+        self._execution_budget = ExecutionBudget.from_settings()
 
     def _effective_tracker(self) -> "TokenTracker":
         overrides = _active_tracker_overrides.get() or {}
         return overrides.get(id(self), self)
+
+    def get_execution_budget(self) -> ExecutionBudget:
+        """Return this execution's fallback budget when no explicit run scope exists."""
+        effective = self._effective_tracker()
+        return effective._execution_budget
 
     @asynccontextmanager
     async def task_budget(self, **_ignored_legacy_token_settings: Any):

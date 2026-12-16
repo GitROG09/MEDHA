@@ -69,6 +69,12 @@ class ExecutionRecord:
 
     def finish(self, status: str = "COMPLETED") -> None:
         """Mark execution as finished and compute duration."""
+        if self.end_time is not None:
+            if self.status == status:
+                return
+            raise RuntimeError(
+                f"Cannot change terminal execution status from {self.status} to {status}."
+            )
         self.status = status
         self.end_time = datetime.now(timezone.utc).isoformat()
         start_dt = datetime.fromisoformat(self.start_time)

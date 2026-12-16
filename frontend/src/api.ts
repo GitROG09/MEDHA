@@ -1,4 +1,5 @@
 import type {
+  ExecutionModeValue,
   ExecutionProvider,
   ExecutionDetail,
   ExecutionPage,
@@ -39,7 +40,7 @@ export const api = {
     provider: ExecutionProvider;
     source_urls: string[];
     max_specialists?: number;
-    execution_mode?: "lite" | "balanced" | "full";
+    execution_mode?: ExecutionModeValue;
   }) => request<{ execution_id: string; status: string }>("/api/executions", {
     method: "POST",
     body: JSON.stringify(payload),

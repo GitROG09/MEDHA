@@ -14,6 +14,7 @@ from models.execution_events import ExecutionEvent, ExecutionEventType
 from models.execution_policy import get_execution_mode_profile
 from utils.helpers import generate_id
 from utils.token_tracker import TokenTracker
+from utils.cost_policy import provider_readiness
 
 
 TERMINAL_STATUSES = {"SUCCESS", "PARTIAL_FAILURE", "FAILED", "CANCELLED"}
@@ -77,11 +78,11 @@ class WebExecutionManager:
     async def submit(self, submission: ExecutionSubmission) -> Dict[str, Any]:
         provider = submission.provider or settings.LLM_PROVIDER
         execution_mode = submission.execution_mode or settings.MEDHA_EXECUTION_MODE
-        specialist_limit = settings.MAX_CONCURRENT_AGENTS
-        if provider == "groq_gemini":
-            mode_limit = get_execution_mode_profile(execution_mode).max_specialists
-            if mode_limit is not None:
-                specialist_limit = min(specialist_limit, mode_limit)
+        mode_limit = get_execution_mode_profile(execution_mode).max_specialists
+        specialist_limit = min(
+            settings.MAX_SPECIALISTS_PER_EXECUTION,
+            mode_limit or settings.MAX_SPECIALISTS_PER_EXECUTION,
+        )
         if (
             submission.max_specialists is not None
             and submission.max_specialists > specialist_limit
@@ -89,22 +90,13 @@ class WebExecutionManager:
             raise ValueError(
                 "The requested specialist count exceeds the selected mode or backend limit."
             )
-        if self.orchestrator_factory is None:
-            if provider == "groq_gemini":
-                configured = all((
-                    settings.GROQ_API_KEY,
-                    settings.GROQ_MODEL,
-                    settings.GEMINI_API_KEY,
-                    settings.GEMINI_MODEL,
-                ))
-            else:
-                configured = (
-                    settings.GROQ_API_KEY and settings.GROQ_MODEL
-                    if provider == "groq"
-                    else settings.GEMINI_API_KEY and settings.GEMINI_MODEL
+        provider_names = ("groq", "gemini") if provider == "groq_gemini" else (provider,)
+        for provider_name in provider_names:
+            readiness = provider_readiness(provider_name)
+            if not readiness.ready:
+                raise ValueError(
+                    f"The selected provider ({provider}) is not ready: {readiness.message}"
                 )
-            if not configured:
-                raise ValueError(f"The selected provider ({provider}) is not configured.")
         async with self._lock:
             self._prune_locked()
             active = sum(job.status in {"QUEUED", "RUNNING"} for job in self._jobs.values())
@@ -142,42 +134,35 @@ class WebExecutionManager:
         execution_mode = job.submission.execution_mode or settings.MEDHA_EXECUTION_MODE
         try:
             from core.orchestrator import MedhaOrchestrator
+            from core.llm_client import create_stage_clients
 
             if self.orchestrator_factory is None:
-                from core.llm_client import create_llm_client, create_stage_clients
-
-                if provider == "groq_gemini":
-                    stage_clients = create_stage_clients(
-                        provider,
-                        token_tracker=TokenTracker(name=f"web_{job.execution_id}"),
-                    )
-                    client_kwargs = {
-                        "llm_client": stage_clients.specialist_client,
-                        "planner_client": stage_clients.planner_client,
-                        "specialist_client": stage_clients.specialist_client,
-                        "synthesizer_client": stage_clients.synthesizer_client,
-                    }
-                else:
-                    client_kwargs = {"llm_client": create_llm_client(provider=provider)}
+                stage_clients = create_stage_clients(
+                    provider,
+                    token_tracker=TokenTracker(name=f"web_{job.execution_id}"),
+                )
+                client_kwargs = {
+                    "llm_client": stage_clients.specialist_client,
+                    "planner_client": stage_clients.planner_client,
+                    "specialist_client": stage_clients.specialist_client,
+                    "synthesizer_client": stage_clients.synthesizer_client,
+                }
                 orchestrator = MedhaOrchestrator(
                     **client_kwargs,
-                    max_concurrency=(
-                        job.submission.max_specialists or settings.MAX_CONCURRENT_AGENTS
+                    max_concurrency=settings.MAX_CONCURRENT_AGENTS,
+                    max_specialists=(
+                        job.submission.max_specialists
+                        or get_execution_mode_profile(execution_mode).max_specialists
                     ),
                     max_repair_iterations=settings.MAX_REPAIR_ITERATIONS,
                     timeout_seconds=settings.EXECUTION_TIMEOUT_SECONDS,
                     storage_mode=settings.MEDHA_STORAGE_MODE,
-                    execution_mode=execution_mode if provider == "groq_gemini" else None,
+                    execution_mode=execution_mode,
                 )
             else:
                 orchestrator = self.orchestrator_factory(job.submission)
 
-            run = (
-                orchestrator._run_legacy_orchestrated_task
-                if provider == "groq_gemini"
-                else orchestrator.run_task
-            )
-            result = await run(
+            result = await orchestrator.run_task(
                 user_input=job.submission.task,
                 source_urls=job.submission.source_urls,
                 storage_mode=settings.MEDHA_STORAGE_MODE,
@@ -185,16 +170,20 @@ class WebExecutionManager:
                 event_callback=lambda event: self._append_event(job, event),
             )
             result_data = result.model_dump(mode="json") if hasattr(result, "model_dump") else result
-            if provider == "groq_gemini":
-                provider_calls = result_data.get("provider_call_records") or []
-                result_data.update({
-                    "provider": provider,
-                    "model": f"{settings.GROQ_MODEL} + {settings.GEMINI_MODEL}",
-                    "request_count": len(provider_calls),
-                    "retry_count": sum(
-                        1 for call in provider_calls if (call.get("retry_number") or 0) > 0
-                    ),
-                })
+            provider_calls = result_data.get("provider_call_records") or []
+            model_by_provider = {
+                "groq": settings.GROQ_MODEL,
+                "gemini": settings.GEMINI_MODEL,
+                "groq_gemini": f"{settings.GROQ_MODEL} + {settings.GEMINI_MODEL}",
+            }
+            result_data.update({
+                "provider": provider,
+                "model": model_by_provider[provider],
+                "request_count": len(provider_calls),
+                "retry_count": sum(
+                    1 for call in provider_calls if (call.get("retry_number") or 0) > 0
+                ),
+            })
             result_data = sanitize_payload(result_data)
             self._bound_message_history(result_data)
             job.result = result_data
@@ -203,10 +192,14 @@ class WebExecutionManager:
                 job.status = "FAILED"
                 job.error = "Execution returned an unsupported terminal status."
             if job.status == "FAILED":
-                job.error = "MEDHA did not complete this execution successfully."
-        except asyncio.CancelledError:
+                job.error = result_data.get("error") or "MEDHA did not complete this execution successfully."
+        except asyncio.CancelledError as cancellation:
             job.status = "CANCELLED"
             job.error = "Execution was cancelled."
+            partial_result = getattr(cancellation, "partial_result", None)
+            if isinstance(partial_result, dict):
+                job.result = sanitize_payload(partial_result)
+                self._bound_message_history(job.result)
             self._append_terminal_event_once(
                 job,
                 "execution_cancelled",
@@ -432,6 +425,7 @@ class WebExecutionManager:
             "created_at": job.created_at,
             "started_at": job.started_at,
             "finished_at": job.finished_at,
+            "error": job.error or result.get("error"),
             "duration_seconds": result.get("duration_seconds"),
             "specialist_count": None if single_pass else len(result.get("task_results") or []),
             "provider": result.get("provider"),

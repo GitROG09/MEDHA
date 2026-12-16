@@ -39,7 +39,8 @@ INITIAL_RETRY_DELAY = float(os.getenv("INITIAL_RETRY_DELAY", "1.0"))
 MAX_RETRY_DELAY = float(os.getenv("MAX_RETRY_DELAY", "10.0"))
 
 # Multi-Agent Execution Configuration
-MAX_CONCURRENT_AGENTS = int(os.getenv("MAX_CONCURRENT_AGENTS", "4"))
+MAX_SPECIALISTS_PER_EXECUTION = int(os.getenv("MAX_SPECIALISTS_PER_EXECUTION", "3"))
+MAX_CONCURRENT_AGENTS = int(os.getenv("MAX_CONCURRENT_AGENTS", "1"))
 MAX_PARALLEL_LLM_REQUESTS = int(os.getenv("MAX_PARALLEL_LLM_REQUESTS", "2"))
 MAX_REPAIR_ITERATIONS = int(os.getenv("MAX_REPAIR_ITERATIONS", "2"))
 EXECUTION_TIMEOUT_SECONDS = float(os.getenv("EXECUTION_TIMEOUT_SECONDS", "300.0"))
@@ -52,6 +53,18 @@ MAX_REPAIR_CLAIMS_PER_ITERATION = int(os.getenv("MAX_REPAIR_CLAIMS_PER_ITERATION
 MAX_LLM_CALLS_PER_TASK = int(os.getenv("MAX_LLM_CALLS_PER_TASK", "25"))
 MAX_INPUT_TOKENS_PER_TASK = int(os.getenv("MAX_INPUT_TOKENS_PER_TASK", "12000"))
 MAX_OUTPUT_TOKENS_PER_CALL = int(os.getenv("MAX_OUTPUT_TOKENS_PER_CALL", "2048"))
+MAX_TOTAL_TOKENS_PER_TASK = int(os.getenv("MAX_TOTAL_TOKENS_PER_TASK", "64000"))
+
+MEDHA_GROQ_FREE_MODELS = tuple(
+    model.strip()
+    for model in os.getenv("MEDHA_GROQ_FREE_MODELS", "").split(",")
+    if model.strip()
+)
+MEDHA_GEMINI_FREE_MODELS = tuple(
+    model.strip()
+    for model in os.getenv("MEDHA_GEMINI_FREE_MODELS", "").split(",")
+    if model.strip()
+)
 
 # 'strict' requires registered evidence; 'general' also accepts well-established textbook knowledge.
 VERIFICATION_MODE = os.getenv("VERIFICATION_MODE", "strict").strip().lower()
@@ -85,6 +98,12 @@ def _env_bool(name: str, default: bool) -> bool:
     if normalized in {"0", "false", "no", "off"}:
         return False
     raise ValueError(f"{name} must be a boolean value.")
+
+
+# Free-tier eligibility is an operator attestation, not a live provider billing check.
+MEDHA_ZERO_COST_POLICY_ENABLED = _env_bool("MEDHA_ZERO_COST_POLICY_ENABLED", True)
+MEDHA_GROQ_FREE_TIER_CONFIRMED = _env_bool("MEDHA_GROQ_FREE_TIER_CONFIRMED", False)
+MEDHA_GEMINI_FREE_TIER_CONFIRMED = _env_bool("MEDHA_GEMINI_FREE_TIER_CONFIRMED", False)
 
 
 # Ephemeral mode is the default. Persistent execution artifacts require an explicit mode choice.
@@ -167,6 +186,8 @@ def validate_settings() -> bool:
             raise ValueError("GEMINI_API_KEY is missing from .env")
         if not GEMINI_MODEL:
             raise ValueError("GEMINI_MODEL is not configured.")
+    if MAX_SPECIALISTS_PER_EXECUTION < 1:
+        raise ValueError("MAX_SPECIALISTS_PER_EXECUTION must be at least 1.")
     if MAX_CONCURRENT_AGENTS < 1:
         raise ValueError("MAX_CONCURRENT_AGENTS must be at least 1.")
     if MAX_PARALLEL_LLM_REQUESTS < 1:
@@ -200,6 +221,9 @@ def validate_settings() -> bool:
 
     if MAX_OUTPUT_TOKENS_PER_CALL < 1:
         raise ValueError("MAX_OUTPUT_TOKENS_PER_CALL must be at least 1.")
+
+    if MAX_TOTAL_TOKENS_PER_TASK < 1:
+        raise ValueError("MAX_TOTAL_TOKENS_PER_TASK must be at least 1.")
 
     if GROQ_REASONING_EFFORT not in ("", "none", "default", "low", "medium", "high"):
         raise ValueError("GROQ_REASONING_EFFORT must be blank or one of: none, default, low, medium, high.")

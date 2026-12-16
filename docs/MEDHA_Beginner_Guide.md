@@ -5,7 +5,7 @@
 
 ## 1. MEDHA in one minute
 
-MEDHA is a Python application that coordinates calls to a language model. It can ask a planner to divide one user task into smaller subtasks, run specialists for those subtasks, share context between them, collect claims, ask a reviewer to challenge those claims, ask specialists to revise some claims, and then produce a final answer.
+MEDHA is a Python application that coordinates calls to a language model. It can ask a planner to divide one user task into smaller subtasks, run specialists for those subtasks, share context between them, collect claims, ask an independent reviewer to challenge those claims, and then produce a final answer.
 
 MEDHA is **not** a model that was trained by this project. The planner, specialists, reviewer, and synthesizer are different roles and prompts. They usually use the same configured provider and model, so they can share the same blind spots.
 
@@ -22,9 +22,9 @@ The main benefit is workflow structure and visibility: a user can inspect which 
 7. Specialists return a deliverable plus findings, claims, references, assumptions, and open questions.
 8. The message bus and shared context pass information between agents. Messages are context, not evidence.
 9. MEDHA extracts or adopts claims and stores them in an Evidence Ledger.
-10. An adversarial reviewer evaluates claims. Rule-based checks can flag specific issues separately from the reviewer's LLM decision.
-11. Claims marked NEEDS_REVISION may be sent back to their originating specialist for a limited repair and re-review.
-12. A synthesizer answers the user's task. If synthesis fails, a clearly labeled unverified fallback may be built from a completed specialist deliverable.
+10. An independent reviewer evaluates claims against their associated evidence. Rule-based checks can flag specific issues separately from the reviewer's LLM decision.
+11. Advanced deliberation may preserve a defended claim, create a pending linked revision after qualification or correction, leave a conceded or unresolved claim pending re-evaluation, or mark a withdrawn claim inactive. Deliberation alone never establishes support. Balanced and Advanced may also ask the originating specialist to repair NEEDS_REVISION claims within configured attempt limits. Every revision receives independent review; Lite does not repair. Claims not reviewed because of an interruption remain UNREVIEWED.
+12. A synthesizer receives the verification report and distinguishes supported, rejected, qualified, unverifiable, and unreviewed claims. If execution stops before synthesis, MEDHA returns a deterministic partial report that preserves completed results without another provider request.
 13. Ephemeral Mode closes the retrieval store, removes the workspace, verifies that its directory is gone, and returns the answer. Persistent Mode retains records according to its retention policy.
 
 ## 3. Main pieces of the code
@@ -79,15 +79,15 @@ A claim is an individual assertion extracted from an agent's response. The ledge
 
 Evidence types distinguish user statements, user-provided artifacts, tool-retrieved sources, benchmark data, reasoning inference, and model domain knowledge. A source qualifies as external only when it has supporting content and traceable provenance. A specialist saying “I found this online” is not equivalent to a recorded retrieval.
 
-The reviewer can return ACCEPT, REJECT, REQUEST_REVISION, or UNVERIFIABLE. Deterministic checks such as the structure/provenance heuristics are stored separately from the original LLM verdict. Current deterministic rules can flag selected unsupported empirical claims and absolutes; they are not a general fact-checker or proof engine.
+The reviewer can return ACCEPT, REJECT, REQUEST_REVISION, or UNVERIFIABLE. These map to supported/accepted, rejected, needs-revision, and unverifiable claim statuses. A failed or missing review is UNREVIEWED, never accepted. The reviewer receives the claim and its registered evidence; specialist agreement, an agent-generated URL, or an unsupported assertion is not evidence. Deliberation qualifications and corrections create a linked pending claim, while withdrawal or supersession keeps the original in audit history but excludes it from active findings. External-verifiability is recorded only for evidence ingested through a trusted retrieval path. Deterministic checks such as structure/provenance heuristics are stored separately from the original LLM verdict. Current rules can flag selected unsupported empirical claims and absolutes; they are not a general fact-checker or proof engine.
 
-Repair only applies to NEEDS_REVISION claims. Rejected claims are not rewritten to make them pass. After the configured repair limit, remaining revision claims become UNVERIFIABLE. Claims not reached because of an interruption remain UNREVIEWED.
+Lite uses lightweight independent checks for evidence gaps and basic contradictions. Balanced adds claim-level evidence relevance and sufficiency review. Advanced adds adversarial scrutiny and retains bounded deliberation. These modes vary review depth, not evidence-integrity standards. Balanced and Advanced can repair only NEEDS_REVISION claims; rejected, accepted, unverifiable and unreviewed claims are excluded. Each repair records its original wording, reviewer feedback and evidence references. A revision and any newly introduced claims must be independently reviewed, and unknown references cannot create evidence. Remaining NEEDS_REVISION claims retain that status when attempts are exhausted. Repair and re-review use the same execution-wide request and token budget as other stages.
 
-The support rate is:
+The support rate is calculated as:
 
-`SUPPORTED reviewed claims / all reviewed claims x 100`
+`accepted / (accepted + rejected + needs-revision + unverifiable) x 100`
 
-Unreviewed claims are excluded. This rate measures the reviewer's decisions, not factual accuracy. A human or expert score against a frozen answer key is needed to evaluate factual accuracy independently.
+UNREVIEWED claims are excluded; if there are no reviewed claims, the rate is N/A. This measures evidence support under MEDHA's review, not factual accuracy. A human or expert score against a frozen answer key is needed to evaluate factual accuracy independently.
 
 ### Strict and general verification modes
 
