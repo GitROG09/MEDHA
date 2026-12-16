@@ -34,6 +34,10 @@ logs/*
 data/
 documents/
 
+# Local-only historical benchmark exports and one-off documentation helper
+benchmark/outputs/smoke/
+docs/_append_limitations.py
+
 # OS files
 .DS_Store
 Thumbs.db

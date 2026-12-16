@@ -19,7 +19,7 @@ This architecture is an engineering aid, not a guarantee of factual correctness.
 - Per-execution `MessageBus` and `SharedContext` for agent communication and shared findings.
 - Groq, Gemini, and Combined provider routes.
 - Optional local hybrid retrieval for supplied documents and explicitly approved HTTPS sources.
-- Claim extraction, evidence provenance, independent reviewer-stage decisions, and bounded targeted repair.
+- Claim extraction, evidence provenance, separate reviewer-stage decisions, and bounded targeted repair.
 - Optional bounded deliberation in the Full execution mode.
 - Request-level provider readiness and local request/token budget enforcement.
 - CLI, Streamlit interface, FastAPI service with a React/TypeScript frontend, and MCP server.
@@ -41,7 +41,7 @@ flowchart LR
     Evidence --> Deliberation[Optional Full-mode deliberation]
     Evidence --> Claims
     Deliberation --> Claims[Claim extraction and registration]
-    Claims --> Review[Independent reviewer stage]
+    Claims --> Review[Separate reviewer stage]
     Review --> Repair[Bounded targeted repair]
     Repair --> Synthesis[Evidence-aware synthesis]
     Synthesis --> Result[Answer, claims, evidence, status]
