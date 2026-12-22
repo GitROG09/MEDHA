@@ -287,7 +287,7 @@ Potential future work, not current guarantees:
 - Broaden evidence integrations while preserving source provenance and operator-controlled access.
 - Evaluate with larger, pre-registered paired samples and blinded human or expert scoring.
 - Improve observability of partial results, quota state, and estimate-versus-reported token usage.
-- Declare formal Python support and project licensing.
+- Declare a formal supported Python version range.
 
 ## License
 
