@@ -291,4 +291,6 @@ Potential future work, not current guarantees:
 
 ## License
 
-No license file is present in the repository. Reuse and redistribution terms have not been specified.
+MEDHA is licensed under the MIT License.
+See the [LICENSE](LICENSE) file for details.
+
