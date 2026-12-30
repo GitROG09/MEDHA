@@ -97,6 +97,36 @@ The reviewer stage combines model review with deterministic checks, including pr
 
 Repair is bounded and limited to eligible claims; it does not turn a correction into verified evidence. Deliberation is also bounded, available only in Full mode, and any proposed claims return to the review workflow. A reviewer model can miss errors or share the underlying model's limitations. Verification should therefore be treated as a traceable workflow, not a guarantee.
 
+## Engineering design: where the guarantees come from
+
+MEDHA's reliability controls are implemented at separate boundaries rather than left entirely to agent prompts.
+
+| Concern | Implementation boundary | What it does |
+|---|---|---|
+| Agent creation | `core/agent_factory.py` | Maps planned subtasks to specialist agent types and records agent instances for the task. |
+| Scheduling | `core/execution_engine.py` | Executes dependency-ready subtasks under a semaphore and an execution timeout; preserves terminal and partial task results on interruption. |
+| Agent communication | `communication/message_bus.py` | Uses per-agent asynchronous inboxes, execution-aware routing, message-count limits, and validation of deliberation participants/envelopes. |
+| Shared findings | `communication/shared_context.py` | Provides the execution's shared context for findings and coordination. Shared messages are coordination data, not evidence. |
+| Evidence and claims | `verification/evidence_ledger.py`, `verification/claim_extractor.py` | Tracks claims, evidence references, source provenance, and review status; extracts atomic claims from structured specialist output or model-generated structured extraction. |
+| Review | `agents/reviewer_agent.py`, `verification/adversarial_reviewer.py` | Combines model review with deterministic checks and explicit decision states. Reviewer output is still model-assisted and can be wrong. |
+| Repair | `verification/repair_engine.py` | Limits the number of repair iterations and claims considered per iteration, then sends revised claims back for review. |
+| Workspace lifecycle | `storage/workspace.py` | Creates a per-execution storage namespace with ephemeral or explicitly persistent lifecycle and cleanup handling. |
+| Provider policy | `core/llm_client.py` and configuration | Applies provider readiness, allowlist, zero-cost operator-attestation, and local request/token budget checks at the provider-request boundary. |
+
+### Execution isolation
+
+The execution engine receives a `MessageBus` and `SharedContext` for the execution it is coordinating. Agent registrations and message routing carry execution identifiers; the message bus validates sender/recipient registration and enforces configured message limits. The workspace manager creates a unique execution workspace and applies the configured ephemeral or persistent cleanup lifecycle.
+
+This is application-level execution scoping, not a claim of operating-system sandboxing or hostile-code isolation. Agents are model-driven application components, not untrusted programs running in separate containers.
+
+### Failure and uncertainty handling
+
+- Dependency-blocked tasks are not treated as completed specialist work.
+- Timeouts, cancellation, provider failures, and budget/quota interruptions can leave partial results; the execution status must be read alongside the answer.
+- Claims are tracked separately from evidence and can remain pending, unreviewed, revision-requested, unverifiable, accepted, or rejected.
+- Repair is bounded. Rephrasing a claim without new support does not create new evidence.
+- A `SUCCESS` workflow status means the configured workflow completed; it is not a factual-accuracy certificate.
+
 ## Project structure
 
 ```text
